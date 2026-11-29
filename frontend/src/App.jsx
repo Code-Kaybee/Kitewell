@@ -3,6 +3,11 @@ import * as StellarSdk from "@stellar/stellar-sdk";
 import { createTxLog } from "./txLog";
 import { minimumBalanceInStroops } from "./accountReserve";
 import {checkFreighterInstalled,
+import { describeFriendbotResult } from "./friendbotResult";
+import { parseHexDataValue } from "./dataHex";
+import { checkPathPaymentDestination, validateStrictReceiveCap } from "./pathPaymentGuards";
+import {
+  checkFreighterInstalled,
   connectFreighterWallet,
   buildPaymentEnvelope,
   buildUnsignedEnvelope,
@@ -12,6 +17,9 @@ import {checkFreighterInstalled,
   changeTrustWithFreighter,
   
   
+  revokeTrustlineSponsorshipWithFreighter,
+  createClaimableBalanceWithFreighter,
+  claimClaimableBalanceWithFreighter,
   clawbackClaimableBalanceWithFreighter,
   
   readKitewellState,
@@ -59,6 +67,8 @@ import {fundWithFriendbot,
   getAccountDetails,
   getOpenOffers,
   getPendingTransactions,
+  getClaimableBalances,
+  getSponsoredTrustlines,
   getOutgoingSponsorships,
   getSponsoredClaimableBalances,
   getOrderBook,
@@ -138,6 +148,8 @@ import MultisigCosignPanel from "./MultisigCosignPanel";
 import LabAdminPanel from "./LabAdminPanel";
 import { completeWebAuthChallenge } from "./sep10WebAuth";
 import { loadIssuerCurrencyList } from "./issuerToml";
+import { createPaymentStreamController } from "./paymentStream";
+import LabContractState from "./LabContractState";
 import {
   normaliseTxHash,
   txStatusPresentation,
@@ -247,6 +259,10 @@ export default function App() {
   });
   const [freighterInstalled, setFreighterInstalled] = useState(null);
   const [balances, setBalances] = useState([]);
+  const [sponsoredTrustlines, setSponsoredTrustlines] = useState([]);
+  const [sponsoredTrustlinesLoading, setSponsoredTrustlinesLoading] = useState(false);
+  const [sponsoredTrustlinesError, setSponsoredTrustlinesError] = useState(null);
+  const [sponsoredTrustlineRefresh, setSponsoredTrustlineRefresh] = useState(0);
   const [hideZeroCreditAssets, setHideZeroCreditAssets] = useState(
     readHideZeroAssetsPreference
   );
@@ -351,6 +367,7 @@ export default function App() {
   const [loadingOffers, setLoadingOffers] = useState(false);
   const [pathResult, setPathResult] = useState(null);
   const [pathQuote, setPathQuote] = useState(null);
+  const [friendbotResult, setFriendbotResult] = useState(null);
   const [unsignedEnvelope, setUnsignedEnvelope] = useState(null);
   const [signingConfirmationOpen, setSigningConfirmationOpen] = useState(false);
   const [labInfo, setLabInfo] = useState(null);
@@ -572,6 +589,40 @@ export default function App() {
     checkFreighterInstalled().then(setFreighterInstalled);
   }, []);
 
+  useEffect(() => {
+    if (!publicKey) return;
+
+    let cancelled = false;
+    const controller = new AbortController();
+
+    Promise.resolve()
+      .then(() => {
+        if (cancelled) return null;
+        setSponsoredTrustlines([]);
+        setSponsoredTrustlinesError(null);
+        setSponsoredTrustlinesLoading(true);
+        return getSponsoredTrustlines(publicKey, { signal: controller.signal });
+      })
+      .then((trustlines) => {
+        if (!cancelled && trustlines) setSponsoredTrustlines(trustlines);
+      })
+      .catch((error) => {
+        if (cancelled || error?.name === "AbortError") return;
+        setSponsoredTrustlines([]);
+        setSponsoredTrustlinesError(
+          error.message || "Could not load sponsored trustlines."
+        );
+      })
+      .finally(() => {
+        if (!cancelled) setSponsoredTrustlinesLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [publicKey, networkId, sponsoredTrustlineRefresh]);
+
   useEffect(() => () => cancelHorizonReads(), []);
 
   // Outgoing sponsorships are a read-only Horizon view. Reload them when the
@@ -747,6 +798,36 @@ export default function App() {
 
 
 
+    setLoading("data-set");
+    try {
+      await manageDataWithFreighter(
+        publicKey,
+        dataForm.name,
+        dataForm.hex ? parseHexDataValue(dataForm.value) : dataForm.value
+      );
+      setDataForm({ name: "", value: "" });
+      await refreshAccountDetails();
+      showToast("Account data submitted.");
+    } catch (err) {
+      showToast(err.message || "Could not set account data.", "error");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleClearData = async (name) => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    setLoading(`data-clear-${name}`);
+    try {
+      await manageDataWithFreighter(publicKey, name, null);
+      await refreshAccountDetails();
+      showToast(`Cleared account data "${name}".`);
+    } catch (err) {
+      showToast(err.message || `Could not clear "${name}".`, "error");
+    } finally {
+      setLoading("");
+    }
+  };
 
 
 
@@ -761,6 +842,9 @@ export default function App() {
       // Generate a scannable QR code for the connected public address.
       setQrCodeDataUrl(await generateAddressQrCode(address));
       setBalances([]);
+      setSponsoredTrustlines([]);
+      setSponsoredTrustlinesError(null);
+      setSponsoredTrustlinesLoading(false);
       setOpenOffers([]);
       setOfferPrices({});
       setOfferResult(null);
@@ -799,6 +883,9 @@ export default function App() {
     setQrCodeDataUrl(null);
     setQrCodeDataUrl(null);
     setBalances([]);
+    setSponsoredTrustlines([]);
+    setSponsoredTrustlinesError(null);
+    setSponsoredTrustlinesLoading(false);
     setOpenOffers([]);
     setOfferPrices({});
     setOfferResult(null);
@@ -830,6 +917,9 @@ export default function App() {
       submitGuardRef.current.reset();
       setNetworkId(id);
       setBalances([]);
+      setSponsoredTrustlines([]);
+      setSponsoredTrustlinesError(null);
+      setSponsoredTrustlinesLoading(false);
       setOpenOffers([]);
       setOfferPrices({});
       setOfferResult(null);
@@ -852,6 +942,7 @@ export default function App() {
       showToast(`Switched to ${next.label}. Refresh to load balances.`, "info");
       if (publicKey) refreshBalances();
       else if (activeTab === "Assets") refreshReserve();
+      if (activeTab === "Lab") loadLabInfo();
     } catch (e) {
       showToast(e.message || "Could not switch network.", "error");
     }
@@ -873,6 +964,7 @@ export default function App() {
     setNetworkId(network.id);
     setCustomNetworkForm({ name: "", horizonUrl: "", rpcUrl: "", passphrase: "" });
     showToast("Custom network removed. Switched to Testnet.", "info");
+    if (activeTab === "Lab") loadLabInfo();
   };
 
   const loadTrades = async (cursor) => {
@@ -951,10 +1043,12 @@ export default function App() {
     if (!publicKey) return showToast("Connect Freighter first.", "error");
     setLoading("fund");
     try {
-      await fundWithFriendbot(publicKey);
+      setFriendbotResult(null);
+      const funded = describeFriendbotResult(await fundWithFriendbot(publicKey));
+      setFriendbotResult(funded);
       const next = await getAccountBalances(publicKey);
       setBalances(next);
-      showToast("Funded with Testnet XLM via Friendbot.");
+      showToast(funded.message);
     } catch (e) {
       showToast(e.message || "Funding failed.", "error");
     } finally {
@@ -1096,6 +1190,37 @@ export default function App() {
       showToast(err.message || `Could not remove the ${asset.code} trustline.`, "error");
     } finally {
       submitGuardRef.current.end(guardKey);
+      setLoading("");
+    }
+  };
+
+  const handleRevokeSponsorship = async (asset) => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    setLoading(`revoke-${asset.key}`);
+    try {
+      await revokeTrustlineSponsorshipWithFreighter(
+        publicKey,
+        asset.code,
+        asset.issuer,
+        asset.holder
+      );
+      setSponsoredTrustlineRefresh((refresh) => refresh + 1);
+      showToast(`${asset.code} sponsorship revoked.`);
+      try {
+        const next = await getAccountBalances(publicKey);
+        setBalances(next);
+      } catch (refreshError) {
+        showToast(
+          `Sponsorship was revoked, but balances could not be refreshed: ${
+            refreshError.message || "unknown error"
+          }`,
+          "error"
+        );
+      }
+    } catch (err) {
+      trackFailedSubmit("revokeSponsorship", err);
+      showToast(err.message || `Could not revoke the ${asset.code} sponsorship.`, "error");
+    } finally {
       setLoading("");
     }
   };
@@ -1389,10 +1514,29 @@ export default function App() {
       return;
     }
 
+    const capCheck = validateStrictReceiveCap({
+      mode: pathForm.mode,
+      sendMax: pathForm.bound,
+      quotes: pathQuote?.paths,
+    });
+    if (!capCheck.ok) {
+      submitGuardRef.current.end("path");
+      return showToast(capCheck.message, "error");
+    }
+
     setLoading("path");
     setTransactionFailure(null);
     setPathResult(null);
     try {
+      const destinationCheck = await checkPathPaymentDestination(
+        pathForm.destination,
+        pathDestAsset
+      );
+      if (!destinationCheck.ok) {
+        const blocked = new Error(destinationCheck.message);
+        blocked.preSign = true;
+        throw blocked;
+      }
       const result = await pathPaymentWithFreighter({
         publicKey,
         destination: pathForm.destination,
@@ -1419,7 +1563,7 @@ export default function App() {
       showToast(`Path payment submitted · ${result.hash.slice(0, 12)}…`);
       startTxWatch(result.hash);
     } catch (err) {
-      trackFailedSubmit("pathPayment", err);
+      if (!err.preSign) trackFailedSubmit("pathPayment", err);
       setTransactionFailure(err.transactionFailure ?? null);
       showToast(err.message || "Path payment failed.", "error");
     } finally {
@@ -1844,11 +1988,14 @@ export default function App() {
   const loadLabInfo = async () => {
     setLoading("lab");
     setLabError(null);
+    setLabState(null);
+    setLabStateError(null);
+    setAdminState(null);
     try {
       const [health, network] = await Promise.all([fetchHealth(), fetchNetworkInfo()]);
       setLabInfo({ health, network });
-      // Use the freshly fetched id rather than stale state from this render.
-      await readLabState(sessionContractId || network.contract?.kitewell);
+      await refreshLabState(sessionContractId || network.contract?.kitewell || null);
+      return { health, network };
     } catch (e) {
       setLabInfo(null);
       setLabError(
@@ -1883,26 +2030,15 @@ export default function App() {
     checkRpc();
   }, [checkRpc, networkId]);
 
-  const refreshLabState = useCallback(async () => {
-    const contractId = labInfo?.network?.contract?.kitewell;
+  const refreshLabState = useCallback(async (explicitContractId) => {
+    const contractId =
+      explicitContractId !== undefined
+        ? explicitContractId
+        : sessionContractId || labInfo?.network?.contract?.kitewell;
     if (!contractId) {
       setLabState(null);
       setLabStateError(null);
       setAdminState(null);
-      return;
-    }
-
-    // The Soroban RPC must be reachable before the Lab tab simulates or
-    // deploys anything. The backend's Horizon requests are intentionally
-    // unaffected: classic payments only need the Horizon server, not the RPC.
-    if (!rpcHealth.ok) {
-      setLabState(null);
-      setAdminState(null);
-      setLabStateError(
-        rpcHealth.error ||
-          `Soroban RPC unreachable (${rpcHealth.description}). ` +
-          "Switch networks and refresh to recheck."
-      );
       return;
     }
 
@@ -1927,12 +2063,12 @@ export default function App() {
     } catch (e) {
       setLabState(null);
       setLabStateError(
-        e.message || "Could not read the kitewell contract via Soroban RPC."
+        e.message || "Could not load the lab name from the contract."
       );
     } finally {
       setLoading("");
     }
-  }, [labInfo, publicKey, rpcHealth]);
+  }, [labInfo, publicKey, sessionContractId]);
 
   const handleBuilderLookup = async (e) => {
     e.preventDefault();
@@ -2503,7 +2639,7 @@ export default function App() {
       setSessionContractId(result.contractId);
       setDeployedContracts((previous) => [...previous, result]);
       setConfirmRedeploy(false);
-      await readLabState(result.contractId);
+      await refreshLabState(result.contractId);
       const copied = await copyToClipboardResult(result.contractId);
       showToast(
         copied.ok
@@ -2588,7 +2724,6 @@ export default function App() {
     if (tab === "Lab") {
       loadLabInfo().then((info) => {
         const contractId = info?.network?.contract?.kitewell;
-        refreshLabState(contractId);
         refreshTtlInfo(contractId);
         loadBuilderPage(0, contractId);
       });
@@ -3584,6 +3719,17 @@ return (
                   <code>{publicKey}</code>
                 </div>
               )}
+              {friendbotResult && (
+                <div className="info-box" role="status">
+                  <span className="eyebrow">Friendbot funding</span>
+                  <p className="muted">{friendbotResult.message}</p>
+                  {friendbotResult.hash && (
+                    <a href={friendbotResult.explorerUrl} target="_blank" rel="noreferrer">
+                      <code>{friendbotResult.hash}</code>
+                    </a>
+                  )}
+                </div>
+              )}
               <button
                 className="btn btn--primary"
                 type="button"
@@ -3672,8 +3818,8 @@ return (
             <div className="section">
               <h2>Balances & trustlines</h2>
               <p className="muted">
-                View holdings, open a trustline, or remove an empty one with Freighter{" "}
-                <code>signTransaction</code>. Removing sets the limit to 0.
+                View holdings, open a trustline, remove an empty one, or revoke a sponsored
+                trustline with Freighter <code>signTransaction</code>.
               </p>
               <div className="info-box">
                 <span className="eyebrow">Minimum XLM calculator</span>
@@ -3758,21 +3904,21 @@ return (
                           })}
                         </span>
                         {!b.isNative && (
-                          <button
-                            className="btn btn--secondary btn--sm"
-                            type="button"
-                            onClick={() => handleRemoveTrust(b)}
-                            disabled={loading === `remove-${b.key}`}
-                            title={
-                              parseFloat(b.balance) > 0
-                                ? "Balance must be 0 before removing this trustline"
-                                : `Remove the ${b.code} trustline`
-                            }
-                          >
-                            {loading === `remove-${b.key}`
-                              ? "Removing…"
-                              : "Remove"}
-                          </button>
+                          <>
+                            <button
+                              className="btn btn--secondary btn--sm"
+                              type="button"
+                              onClick={() => handleRemoveTrust(b)}
+                              disabled={loading === `remove-${b.key}`}
+                              title={
+                                parseFloat(b.balance) > 0
+                                  ? "Balance must be 0 before removing this trustline"
+                                  : `Remove the ${b.code} trustline`
+                              }
+                            >
+                              {loading === `remove-${b.key}` ? "Removing…" : "Remove"}
+                            </button>
+                          </>
                         )}
                       </div>
                       {!b.isNative && (
@@ -3820,6 +3966,45 @@ return (
                     : "No balances yet — fund the account first."}
                 </p>
               )}
+
+              <div className="section">
+                <h3 className="subhead">Trustlines you sponsor</h3>
+                {sponsoredTrustlinesLoading ? (
+                  <p className="muted">Loading sponsored trustlines…</p>
+                ) : sponsoredTrustlinesError ? (
+                  <p className="muted">{sponsoredTrustlinesError}</p>
+                ) : sponsoredTrustlines.length === 0 ? (
+                  <p className="muted">You are not sponsoring any trustlines.</p>
+                ) : (
+                  <ul className="balance-list">
+                    {sponsoredTrustlines.map((asset) => (
+                      <li key={asset.key} className="balance-row">
+                        <div>
+                          <strong>{asset.code}</strong>
+                          <span className="muted balance-row__issuer">
+                            {shortenAddress(asset.issuer)}
+                          </span>
+                          <span className="muted balance-row__issuer">
+                            {asset.holder === publicKey
+                              ? "Held by connected account"
+                              : `Held by ${shortenAddress(asset.holder)}`}
+                          </span>
+                        </div>
+                        <button
+                          className="btn btn--secondary btn--sm"
+                          type="button"
+                          onClick={() => handleRevokeSponsorship(asset)}
+                          disabled={loading === `revoke-${asset.key}`}
+                        >
+                          {loading === `revoke-${asset.key}`
+                            ? "Revoking…"
+                            : "Revoke sponsorship"}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
 
               {poolShares.length > 0 && (
                 <div className="section">
@@ -5558,8 +5743,8 @@ return (
                     <button
                       className="btn btn--secondary"
                       type="button"
-                      onClick={refreshLabState}
-                      disabled={loading === "labstate" || !rpcHealth.ok}
+                      onClick={() => refreshLabState()}
+                      disabled={loading === "labstate"}
                     >
                       {loading === "labstate" ? (
                         <>
@@ -5579,40 +5764,12 @@ return (
                     </div>
                   )}
                   {labState ? (
-                    <div className="info-box">
-                      <span className="eyebrow">Contract state</span>
-                      <div className="metadata-grid">
-                        <div>
-                          <span className="metadata-label">lab_name</span>
-                          <span className="metadata-value">{labState.labName ?? "—"}</span>
-                        </div>
-                        <div>
-                          <span className="metadata-label">builder_count</span>
-                          <span className="metadata-value">{labState.builderCount ?? 0}</span>
-                        </div>
-                        <div>
-                          <span className="metadata-label">get_builder (you)</span>
-                          <span className="metadata-value">
-                            {publicKey ? labState.builder ?? "Not registered" : "Connect to check"}
-                          </span>
-                        </div>
-                        <div>
-                          <span className="metadata-label">paused</span>
-                          <span className="metadata-value">
-                            {labState.paused ? "Yes — registration paused" : "No"}
-                          </span>
-                        </div>
-                        <div>
-                          <span className="metadata-label">get_admin</span>
-                          <span className="metadata-value">
-                            {labState.admin ? shortenAddress(labState.admin) : "Not set"}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
+                    <LabContractState labState={labState} publicKey={publicKey} />
                   ) : (
                     <p className="muted">
-                      Reads lab_name, builder_count, and get_builder via Soroban RPC.
+                      {activeContractId
+                        ? "Reads lab_name, builder_count, and get_builder via Soroban RPC."
+                        : "No contract is configured; there is no lab state to read."}
                     </p>
                   )}
                   <LabAdminPanel
@@ -5628,7 +5785,9 @@ return (
                   {labStateError && (
                     <div className="info-box info-box--warning">
                       <span className="eyebrow">Contract state</span>
-                      <p className="muted">{labStateError}</p>
+                      <p className="muted">
+                        Could not load the lab name: {labStateError}
+                      </p>
                     </div>
                   )}
 
