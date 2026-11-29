@@ -1028,18 +1028,6 @@ export async function getAccountDetails(publicKey, options = {}) {
     }
   }
 
-  const account = await getServer().loadAccount(publicKey);
-  return {
-    id: account.id,
-    sequence: account.sequenceNumber(),
-    subentryCount: account.subentry_count,
-    lastModifiedLedger: account.last_modified_ledger ?? null,
-    thresholds: account.thresholds,
-    balances: mapHorizonBalances(account),
-    dataEntries: mapAccountDataEntries(account),
-    signers: account.signers || [],
-    explorerUrl: explorerAccountUrl(publicKey),
-  };
   return withHorizon429Backoff(async () => {
     const account = await getServer().loadAccount(publicKey);
     const baseReserve = await readBaseReserve();
@@ -1316,29 +1304,6 @@ export async function getClaimableBalances(publicKey) {
   );
 
   return balances.filter((balance) => balance.createdByAccount);
-  if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
-    throw new Error("Connect a valid Freighter address first.");
-  }
-
-  const page = await getServer()
-    .claimableBalances()
-    .claimant(publicKey)
-    .limit(200)
-    .order("desc")
-    .call();
-
-  return (page.records || []).map((balance) => ({
-    id: balance.id,
-    asset:
-      balance.asset === "native"
-        ? "XLM"
-        : `${balance.asset_code || balance.asset}`,
-    assetCode: balance.asset_code,
-    assetIssuer: balance.asset_issuer,
-    amount: balance.amount,
-    claimants: balance.claimants || [],
-    sponsor: balance.sponsor || null,
-  }));
 }
 
 export const listClaimableBalances = getClaimableBalances;
