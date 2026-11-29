@@ -870,6 +870,7 @@ function mapHorizonBalances(account) {
         issuer: null,
         balance: b.balance,
         limit: null,
+        ...(b.sponsor ? { sponsor: b.sponsor } : {}),
         isNative: true,
         sellingLiabilities,
         buyingLiabilities,
@@ -895,6 +896,7 @@ function mapHorizonBalances(account) {
       issuer: b.asset_issuer,
       balance: b.balance,
       limit: b.limit,
+      ...(b.sponsor ? { sponsor: b.sponsor } : {}),
       isNative: false,
       sellingLiabilities,
       buyingLiabilities,
@@ -970,7 +972,54 @@ export async function getAccountBalances(publicKey, options = {}) {
   }, options);
 }
 
-export async function getAccountDetails(publicKey) {
+/** Load trustlines whose subentry sponsorship is provided by `publicKey`. */
+export async function getSponsoredTrustlines(publicKey, options = {}) {
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+    throw new Error("Connect a valid Freighter address first.");
+  }
+
+  return withHorizon429Backoff(async () => {
+    let page = await getServer()
+      .accounts()
+      .sponsor(publicKey)
+      .limit(200)
+      .call();
+    const trustlines = [];
+
+    while (page.records.length > 0) {
+      for (const account of page.records) {
+        const holder = account.account_id ?? account.id;
+        if (!holder) {
+          throw new Error("Horizon returned a sponsored account without an ID.");
+        }
+
+        for (const balance of account.balances || []) {
+          if (
+            balance.sponsor !== publicKey ||
+            !balance.asset_code ||
+            !balance.asset_issuer
+          ) {
+            continue;
+          }
+
+          trustlines.push({
+            key: `${holder}:${balance.asset_code}:${balance.asset_issuer}`,
+            holder,
+            code: balance.asset_code,
+            issuer: balance.asset_issuer,
+          });
+        }
+      }
+
+      if (page.records.length < 200) break;
+      page = await page.next();
+    }
+
+    return trustlines;
+  }, options);
+}
+
+export async function getAccountDetails(publicKey, options = {}) {
   if (backendIsUsable()) {
     try {
       return await fetchAccountViaApi(publicKey, getActiveNetworkId());
@@ -991,6 +1040,21 @@ export async function getAccountDetails(publicKey) {
     signers: account.signers || [],
     explorerUrl: explorerAccountUrl(publicKey),
   };
+  return withHorizon429Backoff(async () => {
+    const account = await getServer().loadAccount(publicKey);
+    const baseReserve = await readBaseReserve();
+    return {
+      id: account.id,
+      sequence: account.sequenceNumber(),
+      subentryCount: account.subentry_count,
+      lastModifiedLedger: account.last_modified_ledger ?? null,
+      thresholds: account.thresholds,
+      signers: account.signers || [],
+      balances: mapHorizonBalances(account, baseReserve),
+      dataEntries: mapAccountDataEntries(account),
+      explorerUrl: explorerAccountUrl(publicKey),
+    };
+  }, options);
 }
 
 function offerAssetDescriptor(asset) {
@@ -1252,6 +1316,29 @@ export async function getClaimableBalances(publicKey) {
   );
 
   return balances.filter((balance) => balance.createdByAccount);
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+    throw new Error("Connect a valid Freighter address first.");
+  }
+
+  const page = await getServer()
+    .claimableBalances()
+    .claimant(publicKey)
+    .limit(200)
+    .order("desc")
+    .call();
+
+  return (page.records || []).map((balance) => ({
+    id: balance.id,
+    asset:
+      balance.asset === "native"
+        ? "XLM"
+        : `${balance.asset_code || balance.asset}`,
+    assetCode: balance.asset_code,
+    assetIssuer: balance.asset_issuer,
+    amount: balance.amount,
+    claimants: balance.claimants || [],
+    sponsor: balance.sponsor || null,
+  }));
 }
 
 export const listClaimableBalances = getClaimableBalances;

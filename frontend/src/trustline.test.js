@@ -54,6 +54,7 @@ vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
 const StellarSdk = await import("@stellar/stellar-sdk");
 const {
   changeTrustWithFreighter,
+  revokeTrustlineSponsorshipWithFreighter,
   createAccountWithFreighter,
 } = await import("./freighter");
 
@@ -99,6 +100,31 @@ describe("changeTrustWithFreighter", () => {
 
     const op = submitTransactionMock.mock.calls[0][0].operations[0];
     expect(parseFloat(op.limit)).toBeGreaterThan(0);
+  });
+
+  it("builds revokeSponsorship for a sponsored trustline without removing it", async () => {
+    await revokeTrustlineSponsorshipWithFreighter(SOURCE, "usdc", ISSUER);
+
+    const operations = submitTransactionMock.mock.calls[0][0].operations;
+    expect(operations).toHaveLength(1);
+    expect(operations[0].type).toBe("revokeTrustlineSponsorship");
+    expect(operations[0].account).toBe(SOURCE);
+    expect(operations[0].asset.getCode()).toBe("USDC");
+    expect(operations[0].asset.getIssuer()).toBe(ISSUER);
+  });
+
+  it("uses the holder account for a trustline sponsored on another account", async () => {
+    const holder = StellarSdk.Keypair.random().publicKey();
+    await revokeTrustlineSponsorshipWithFreighter(
+      SOURCE,
+      "usdc",
+      ISSUER,
+      holder
+    );
+
+    const operation = submitTransactionMock.mock.calls[0][0].operations[0];
+    expect(loadAccountMock).toHaveBeenCalledWith(SOURCE);
+    expect(operation.account).toBe(holder);
   });
 
   it("rejects an invalid issuer before submitting", async () => {
