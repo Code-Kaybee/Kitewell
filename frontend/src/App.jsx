@@ -1,56 +1,11 @@
-import {useState, useCallback, useEffect, useRef, } from "react";
+import { useState, useCallback, useEffect, useRef } from "react";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { createTxLog } from "./txLog";
-import { minimumBalanceInStroops } from "./accountReserve";
-import {checkFreighterInstalled,
+import { calculateMinimumBalance, formatStroops, minimumBalanceInStroops } from "./accountReserve";
 import { describeFriendbotResult } from "./friendbotResult";
-import { parseHexDataValue } from "./dataHex";
+
 import { checkPathPaymentDestination, validateStrictReceiveCap } from "./pathPaymentGuards";
-import {
-  checkFreighterInstalled,
-  connectFreighterWallet,
-  buildPaymentEnvelope,
-  buildUnsignedEnvelope,
-  submitEnvelopeWithFreighter,
-  pathPaymentWithFreighter,
-  
-  changeTrustWithFreighter,
-  
-  
-  revokeTrustlineSponsorshipWithFreighter,
-  createClaimableBalanceWithFreighter,
-  claimClaimableBalanceWithFreighter,
-  clawbackClaimableBalanceWithFreighter,
-  
-  readKitewellState,
-  registerBuilderWithFreighter,
-  readAdminState,
-  proposeAdminWithFreighter,
-  acceptAdminWithFreighter,
-  getServer,
-  currentPassphrase,
-  setAccountOptionsWithFreighter,
-  allowTrustWithFreighter,
-  readContractInstanceTtl,
-  extendContractTtlWithFreighter,
-  readContractTTL,
-  extendCodeTTL,
-  readKitewellEvents,
-  submitFailureResult,
-  signChallengeWithFreighter,
-  simulateRegisterBuilder,
-  listKitewellBuilders,
-  readKitewellBuilder,
-  createSponsoredAccountDraft,
-  sponsorAccountCreationWithFreighter,
-  deployKitewellContract,
-  createAccountWithFreighter,
-  preparePaymentWithFreighter,
-  confirmPaymentWithFreighter,
-  checkSorobanRpcHealth,
-  parseSep7PayUri,
-  TRANSACTION_FEE_STROOPS,
-} from "./freighter";
+import { checkFreighterInstalled, connectFreighterWallet, buildPaymentEnvelope, buildUnsignedEnvelope, submitEnvelopeWithFreighter, pathPaymentWithFreighter, changeTrustWithFreighter, revokeTrustlineSponsorshipWithFreighter, clawbackClaimableBalanceWithFreighter, readKitewellState, registerBuilderWithFreighter, readAdminState, proposeAdminWithFreighter, acceptAdminWithFreighter, getServer, currentPassphrase, setAccountOptionsWithFreighter, allowTrustWithFreighter, extendContractTtlWithFreighter, readContractTTL, extendCodeTTL, readKitewellEvents, submitFailureResult, signChallengeWithFreighter, simulateRegisterBuilder, listKitewellBuilders, readKitewellBuilder, createSponsoredAccountDraft, sponsorAccountCreationWithFreighter, deployKitewellContract, createAccountWithFreighter, preparePaymentWithFreighter, confirmPaymentWithFreighter, checkSorobanRpcHealth, parseSep7PayUri, TRANSACTION_FEE_STROOPS } from "./freighter";
 import {
   appendBuilderPage,
   isBuilderCountMismatch,
@@ -60,46 +15,12 @@ import {
   downloadFailedSubmitLog,
 } from "./failedSubmitLog";
 import { copyToClipboardResult } from "./copyToClipboardResult";
-import {shortenAddress, splitMuxedAddress, buildMuxedAddress } from "./addressFormat";
+import { shortenAddress, splitMuxedAddress, buildMuxedAddress } from "./addressFormat";
 import { generateAddressQrCode } from "./addressQr";
-import {fundWithFriendbot,
-  
-  getAccountBalances,
-  getAccountDetails,
-  getOpenOffers,
-  getPendingTransactions,
-  getClaimableBalances,
-  getSponsoredTrustlines,
-  getOutgoingSponsorships,
-  getSponsoredClaimableBalances,
-  getOrderBook,
-  getAccountTrades,
-  buildAsset,
-  isHorizonSlowdownError,
-  HORIZON_SLOWDOWN_MESSAGE,
-  getLiquidityPool,
-  liquidityPoolDeposit,
-  liquidityPoolWithdraw,
-  getTransactions,
-  resolveFederationAddress,
-  explorerAccountUrl,
-  explorerTxUrl,
-  downloadAccountSnapshot,
-  getAccountAuthConfig,
-  getIssuedAssetTrustlines,
-  accountLedgerStatus,
-  IMMUTABLE_CONFIRMATION,
-  
-  
-  watchOfferUntilGone, filterVisibleBalances, getAccountOffers, buildManageSellOffer, getFeeStats, getLatestBaseReserve } from "./stellar";
+import { fundWithFriendbot, buildAsset, getAccountBalances, getAccountDetails, getOpenOffers, getPendingTransactions, getSponsoredTrustlines, getOutgoingSponsorships, getSponsoredClaimableBalances, getOrderBook, getAccountTrades, isHorizonSlowdownError, HORIZON_SLOWDOWN_MESSAGE, getLiquidityPool, liquidityPoolDeposit, liquidityPoolWithdraw, getTransactions, resolveFederationAddress, explorerAccountUrl, explorerTxUrl, downloadAccountSnapshot, getAccountAuthConfig, getIssuedAssetTrustlines, accountLedgerStatus, IMMUTABLE_CONFIRMATION, watchOfferUntilGone, filterVisibleBalances, getAccountOffers, buildManageSellOffer, getFeeStats, getLatestBaseReserve } from "./stellar";
 import { downloadCsv } from "./csvExport";
 import { buildersToCsv } from "./builderCsv";
-import {
-  
-  parseOrderBookPair,
-  readStoredOrderBookPair,
-  saveOrderBookPair,
-} from "./orderBookPair";
+import { parseOrderBookPair, readStoredOrderBookPair, saveOrderBookPair } from "./orderBookPair";
 import {
   assertTradablePair,
   offerPriceFractionFromRow,
@@ -111,34 +32,19 @@ import {
   readStoredSendForm,
   saveSendFormMemory,
 } from "./sendFormMemory";
-import {
-  calculateMinimumBalance,
-  formatStroops,
-  
-  
-  
-} from "./accountReserve";
 import { validatePaymentAmount } from "./validatePaymentAmount";
 import { filterTransactionHistory } from "./txHistoryFilter";
-import {fetchHealth, fetchNetworkInfo, fetchLatestHorizonLedger } from "./api";
+import { fetchHealth, fetchNetworkInfo, fetchLatestHorizonLedger } from "./api";
 import {
   describeEndSponsorship,
   endSponsorshipWithFreighter,
   hasEndSponsorshipAction,
 } from "./sponsorshipRevoke";
+import { readContractInstanceTtl } from "./contractInstanceTtl";
 import { decodeEnvelope, formatArgumentValue } from "./envelopeDecoder";
 import { formatSimulationFee } from "./simulationFees";
 import { mapPaymentMemo } from "./paymentMemo";
-import {
-  
-  getActiveNetwork,
-  getActiveNetworkId,
-  getAvailableNetworks,
-  isFriendbotAvailable,
-  removeCustomNetwork,
-  saveCustomNetwork,
-  setActiveNetwork,
-} from "./network";
+import { getActiveNetwork, getActiveNetworkId, getAvailableNetworks, isFriendbotAvailable, removeCustomNetwork, saveCustomNetwork, setActiveNetwork } from "./network";
 import { validateAssetCode } from "./validateAssetCode";
 import { fetchPathQuote, formatPathHops } from "./paths";
 import { decodeTransactionEnvelope } from "./txInspector";
@@ -148,7 +54,7 @@ import MultisigCosignPanel from "./MultisigCosignPanel";
 import LabAdminPanel from "./LabAdminPanel";
 import { completeWebAuthChallenge } from "./sep10WebAuth";
 import { loadIssuerCurrencyList } from "./issuerToml";
-import { createPaymentStreamController } from "./paymentStream";
+
 import LabContractState from "./LabContractState";
 import {
   normaliseTxHash,
@@ -165,7 +71,7 @@ import {
 import "./App.css";
 import { formatHistoryFee } from "./historyFee";
 import { TransactionFailureNotice } from "./TransactionFailureNotice";
-import {saveFeeSetting, loadFeeSetting } from "./feeSetting";
+import { saveFeeSetting, loadFeeSetting } from "./feeSetting";
 import { createSubmitGuard } from "./submitGuard";
 
 const TABS = [
@@ -799,22 +705,6 @@ export default function App() {
 
 
 
-    setLoading("data-set");
-    try {
-      await manageDataWithFreighter(
-        publicKey,
-        dataForm.name,
-        dataForm.hex ? parseHexDataValue(dataForm.value) : dataForm.value
-      );
-      setDataForm({ name: "", value: "" });
-      await refreshAccountDetails();
-      showToast("Account data submitted.");
-    } catch (err) {
-      showToast(err.message || "Could not set account data.", "error");
-    } finally {
-      setLoading("");
-    }
-  };
 
 
 
@@ -2965,29 +2855,6 @@ export default function App() {
   );
 
   
-  const readLabState = useCallback(
-    async (contractId) => {
-      if (!contractId) {
-        setLabState(null);
-        setLabStateError(null);
-        return;
-      }
-      setLoading("labstate");
-      setLabStateError(null);
-      try {
-        const state = await readKitewellState(contractId, publicKey);
-        setLabState(state);
-      } catch (e) {
-        setLabState(null);
-        setLabStateError(
-          e.message || "Could not read the kitewell contract via Soroban RPC."
-        );
-      } finally {
-        setLoading("");
-      }
-    },
-    [publicKey]
-  );
 
   const actualSubentryCount = accountDetails?.subentryCount;
 
