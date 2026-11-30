@@ -54,11 +54,11 @@ export {
 
 import * as freighterApi from "@stellar/freighter-api";
 
-function getServer() {
+export function getServer() {
   return new StellarSdk.Horizon.Server(getActiveNetwork().horizonUrl);
 }
 
-function currentPassphrase() {
+export function currentPassphrase() {
   return getActiveNetwork().passphrase;
 }
 
