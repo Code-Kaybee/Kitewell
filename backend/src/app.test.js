@@ -352,6 +352,8 @@ test("GET /api/payments/:address filters out non-payment records", async (t) => 
       fee_charged: "100",
       operation_count: 1,
       fee_bumped: false,
+      source_account: null,
+      fee_account: null,
       memo_type: "text",
       memo: "invoice-42",
       memo_bytes: "aW52b2ljZS00Mg==",

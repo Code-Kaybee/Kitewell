@@ -4,7 +4,10 @@ import * as StellarSdk from "@stellar/stellar-sdk";
 import { mapBalances } from "./mapBalances.js";
 import { createRateLimiter } from "./rateLimit.js";
 import { resolveNetwork, resolveRequestNetwork } from "./networkConfig.js";
-import { mapTransactionFee } from "./transactionFee.js";
+import {
+  mapTransactionFee,
+  mapTransactionSources,
+} from "./transactionFee.js";
 
 /**
  * Build the Kitewell Express app.
@@ -198,8 +201,6 @@ export function createApp({ horizon, env = process.env } = {}) {
         .limit(limit)
         .order("desc");
 
-      // Embeds each payment's transaction record, the source of fee and
-      // operation count. Stubbed builders may not implement `join`.
       // Embeds each payment's transaction record when supported
       if (typeof request.join === "function") {
         request = request.join("transactions");
@@ -222,6 +223,7 @@ export function createApp({ horizon, env = process.env } = {}) {
           transaction_hash: p.transaction_hash,
           created_at: p.created_at,
           ...mapTransactionFee(p.transaction),
+          ...mapTransactionSources(p.transaction),
           ...(typeof p.transaction?.memo_type === "string"
             ? {
                 memo_type: p.transaction.memo_type,

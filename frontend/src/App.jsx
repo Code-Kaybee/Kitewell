@@ -5,49 +5,7 @@ import { calculateMinimumBalance, formatStroops, minimumBalanceInStroops } from 
 import { describeFriendbotResult } from "./friendbotResult";
 
 import { checkPathPaymentDestination, validateStrictReceiveCap } from "./pathPaymentGuards";
-import {
-  checkFreighterInstalled,
-  connectFreighterWallet,
-  buildPaymentEnvelope,
-  buildUnsignedEnvelope,
-  submitEnvelopeWithFreighter,
-  pathPaymentWithFreighter,
-  changeOfferPriceWithFreighter,
-  changeTrustWithFreighter,
-  revokeTrustlineSponsorshipWithFreighter,
-  createClaimableBalanceWithFreighter,
-  claimClaimableBalanceWithFreighter,
-  clawbackClaimableBalanceWithFreighter,
-  clawbackWithFreighter,
-  readKitewellState,
-  registerBuilderWithFreighter,
-  sendSacTransferWithFreighter,
-  inspectInnerEnvelope,
-  feeBumpInnerEnvelopeWithFreighter,
-  isTxBadSeqFailure,
-  readAdminState,
-  proposeAdminWithFreighter,
-  acceptAdminWithFreighter,
-  setAccountOptionsWithFreighter,
-  allowTrustWithFreighter,
-  readContractInstanceTtl,
-  extendContractTtlWithFreighter,
-  readContractTTL,
-  extendCodeTTL,
-  readKitewellEvents,
-  submitFailureResult,
-  signChallengeWithFreighter,
-  simulateRegisterBuilder,
-  listKitewellBuilders,
-  readKitewellBuilder,
-  createSponsoredAccountDraft,
-  sponsorAccountCreationWithFreighter,
-  deployKitewellContract,
-  computeWasmHash,
-  compareWasmHashes,
-  readPausedState,
-  filterEventsByBuilder,
-} from "./freighter";
+import { checkFreighterInstalled, connectFreighterWallet, buildPaymentEnvelope, buildUnsignedEnvelope, submitEnvelopeWithFreighter, pathPaymentWithFreighter, changeTrustWithFreighter, revokeTrustlineSponsorshipWithFreighter, clawbackClaimableBalanceWithFreighter, readKitewellState, registerBuilderWithFreighter, readAdminState, proposeAdminWithFreighter, acceptAdminWithFreighter, getServer, currentPassphrase, setAccountOptionsWithFreighter, allowTrustWithFreighter, extendContractTtlWithFreighter, readContractTTL, extendCodeTTL, readKitewellEvents, submitFailureResult, signChallengeWithFreighter, simulateRegisterBuilder, listKitewellBuilders, readKitewellBuilder, createSponsoredAccountDraft, sponsorAccountCreationWithFreighter, deployKitewellContract, createAccountWithFreighter, preparePaymentWithFreighter, confirmPaymentWithFreighter, checkSorobanRpcHealth, parseSep7PayUri, TRANSACTION_FEE_STROOPS } from "./freighter";
 import {
   appendBuilderPage,
   isBuilderCountMismatch,
@@ -57,48 +15,9 @@ import {
   downloadFailedSubmitLog,
 } from "./failedSubmitLog";
 import { copyToClipboardResult } from "./copyToClipboardResult";
-import { TransactionSources } from "./TransactionSources";
-import { shortenAddress } from "./addressFormat";
+import { shortenAddress, splitMuxedAddress, buildMuxedAddress } from "./addressFormat";
 import { generateAddressQrCode } from "./addressQr";
-import {
-  fundWithFriendbot,
-  buildAsset,
-  getAccountBalances,
-  getAccountDetails,
-  getOpenOffers,
-  getPendingTransactions,
-  getClaimableBalances,
-  getClaimableBalancesForClaimant,
-  getSponsoredClaimableBalances,
-  getAccountTrades,
-  isHorizonSlowdownError,
-  HORIZON_SLOWDOWN_MESSAGE,
-  getSponsoredTrustlines,
-  getOutgoingSponsorships,
-  getOrderBook,
-  getLiquidityPool,
-  liquidityPoolDeposit,
-  liquidityPoolWithdraw,
-  getTransactions,
-  groupPaymentsByDay,
-  resolveFederationAddress,
-  explorerAccountUrl,
-  explorerTxUrl,
-  getTrades,
-  withOfferOriginalAmounts,
-  describeOfferFill,
-  downloadAccountSnapshot,
-  getAccountAuthConfig,
-  getIssuedAssetTrustlines,
-  accountLedgerStatus,
-  IMMUTABLE_CONFIRMATION,
-  getTransactionMemos,
-  buildPaymentsCsv,
-  PAYMENTS_CSV_FILENAME,
-  getAccountMergeBlockers,
-  formatDataValue,
-  isBinaryDataValue,
-} from "./stellar";
+import { fundWithFriendbot, buildAsset, getAccountBalances, getAccountDetails, getOpenOffers, getPendingTransactions, getSponsoredTrustlines, getOutgoingSponsorships, getSponsoredClaimableBalances, getOrderBook, getAccountTrades, isHorizonSlowdownError, HORIZON_SLOWDOWN_MESSAGE, getLiquidityPool, liquidityPoolDeposit, liquidityPoolWithdraw, getTransactions, resolveFederationAddress, explorerAccountUrl, explorerTxUrl, downloadAccountSnapshot, getAccountAuthConfig, getIssuedAssetTrustlines, accountLedgerStatus, IMMUTABLE_CONFIRMATION, watchOfferUntilGone, filterVisibleBalances, getAccountOffers, buildManageSellOffer, getFeeStats, getLatestBaseReserve } from "./stellar";
 import { downloadCsv } from "./csvExport";
 import { buildersToCsv } from "./builderCsv";
 import { parseOrderBookPair, readStoredOrderBookPair, saveOrderBookPair } from "./orderBookPair";
@@ -123,18 +42,9 @@ import {
 } from "./sponsorshipRevoke";
 import { readContractInstanceTtl } from "./contractInstanceTtl";
 import { decodeEnvelope, formatArgumentValue } from "./envelopeDecoder";
-import { formatSimulationFee, isSimulationReady } from "./simulationFees";
+import { formatSimulationFee } from "./simulationFees";
 import { mapPaymentMemo } from "./paymentMemo";
-import {
-  NETWORKS,
-  getActiveNetwork,
-  getActiveNetworkId,
-  getAvailableNetworks,
-  isFriendbotAvailable,
-  removeCustomNetwork,
-  saveVerifiedCustomNetwork,
-  setActiveNetwork,
-} from "./network";
+import { getActiveNetwork, getActiveNetworkId, getAvailableNetworks, isFriendbotAvailable, removeCustomNetwork, saveCustomNetwork, setActiveNetwork } from "./network";
 import { validateAssetCode } from "./validateAssetCode";
 import { fetchPathQuote, formatPathHops } from "./paths";
 import { decodeTransactionEnvelope } from "./txInspector";
@@ -216,7 +126,8 @@ const MEMO_FIELDS = {
     inputMode: "numeric",
   },
   hash: {
-    maxLength: 128,
+    maxLength: 64,
+    pattern: "[0-9a-fA-F]{64}",
     placeholder: "64 hexadecimal characters",
   },
 };
@@ -319,26 +230,6 @@ export default function App() {
     destination: "",
     startingBalance: "",
   });
-  const [mergeForm, setMergeForm] = useState({ destination: "", retypeDestination: "" });
-  const [mergeBlockers, setMergeBlockers] = useState([]);
-
-  useEffect(() => {
-    if (!publicKey) {
-      setMergeBlockers([]);
-      return;
-    }
-    let cancelled = false;
-    getAccountMergeBlockers(publicKey)
-      .then((blockers) => {
-        if (!cancelled) setMergeBlockers(blockers);
-      })
-      .catch(() => {
-        if (!cancelled) setMergeBlockers([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [publicKey]);
   const [baseReserveInStroops, setBaseReserveInStroops] = useState(null);
   const [reserveError, setReserveError] = useState(null);
   const refreshReserve = useCallback(async () => {
@@ -354,13 +245,6 @@ export default function App() {
     }
   }, []);
   const [reserveSubentryCount, setReserveSubentryCount] = useState("0");
-  const [limitChangeForm, setLimitChangeForm] = useState({});
-  const [openOffers, setOpenOffers] = useState([]);
-  const [offerPrices, setOfferPrices] = useState({});
-  const [offerError, setOfferError] = useState(null);
-  const [offerLoading, setOfferLoading] = useState(false);
-  const [offerRefresh, setOfferRefresh] = useState(0);
-  const [offerResult, setOfferResult] = useState(null);
   const [pathForm, setPathForm] = useState({
     mode: "strictSend",
     destination: "",
@@ -407,50 +291,18 @@ export default function App() {
   const [proposeAdminForm, setProposeAdminForm] = useState({ address: "" });
   const [registerForm, setRegisterForm] = useState({ name: "" });
   const [lastRegisterTx, setLastRegisterTx] = useState(null);
-  const [sacForm, setSacForm] = useState({ assetKey: "", destination: "", amount: "" });
-  const [feeBumpForm, setFeeBumpForm] = useState({ innerXdr: "", feePerOperation: "" });
-  const [innerEnvelopeInfo, setInnerEnvelopeInfo] = useState(null);
-  const [feeBumpResult, setFeeBumpResult] = useState(null);
-  const [renameForm, setRenameForm] = useState({ name: "" });
   const [inspectForm, setInspectForm] = useState({ xdr: "" });
   const [inspectResult, setInspectResult] = useState(null);
   const [inspectError, setInspectError] = useState(null);
   const [sessionContractId, setSessionContractId] = useState(null);
   const [deployedContracts, setDeployedContracts] = useState([]);
   const [wasmFile, setWasmFile] = useState(null);
-  const [localWasmHash, setLocalWasmHash] = useState(null);
-  const [onChainWasmHash, setOnChainWasmHash] = useState(null);
-  const [wasmCompareResult, setWasmCompareResult] = useState(null);
-  const [registrationPaused, setRegistrationPaused] = useState(null);
-  const [pausedReadError, setPausedReadError] = useState(null);
-  const [builderFilterInput, setBuilderFilterInput] = useState("");
-  const [activeBuilderFilter, setActiveBuilderFilter] = useState("");
-  const [builderFilterError, setBuilderFilterError] = useState(null);
-  const [accountFiguresTimestamp, setAccountFiguresTimestamp] = useState(null);
-  const [accountFiguresStale, setAccountFiguresStale] = useState(false);
-
   const [confirmRedeploy, setConfirmRedeploy] = useState(false);
   const [deployError, setDeployError] = useState(null);
   const tabRefs = useRef([]);
   const horizonAbortRef = useRef(null);
   const [accountDetails, setAccountDetails] = useState(null);
-  const [clawbackAssets, setClawbackAssets] = useState([]);
-  const [clawbackForm, setClawbackForm] = useState({
-    assetKey: "",
-    holder: "",
-    amount: "",
-  });
-  const [claimableForm, setClaimableForm] = useState({
-    claimant: "",
-    amount: "",
-    assetKey: "native",
-    predicateMode: "unconditional",
-    ledgerTime: "",
-  });
-  const [claimableResult, setClaimableResult] = useState(null);
-  const [claimableToClaim, setClaimableToClaim] = useState([]);
-  const [selectedSigners, setSelectedSigners] = useState([]);
-  const [horizonNotice, setHorizonNotice] = useState(null);
+  const [, setClawbackAssets] = useState([]);
   const [failedSubmits, setFailedSubmits] = useState([]);
   const failedSubmitLogRef = useRef(createFailedSubmitLog());
   const [webAuthForm, setWebAuthForm] = useState({ endpoint: "", serverAccount: "" });
@@ -798,9 +650,6 @@ export default function App() {
       setHorizonNotice(null);
       const claimables = await getSponsoredClaimableBalances(publicKey).catch(() => []);
       setClaimableBalances(claimables);
-      getClaimableBalancesForClaimant(publicKey)
-        .then((rows) => setClaimableToClaim(rows))
-        .catch(() => setClaimableToClaim([]));
       try {
         const details = await getAccountDetails(publicKey, { signal });
         const latestLedger = await fetchLatestHorizonLedger(
@@ -854,28 +703,8 @@ export default function App() {
     }
   };
 
-  const refreshAccountDetails = async () => {
-    if (!publicKey) return;
-    try {
-      setAccountDetails(await getAccountDetails(publicKey));
-    } catch {
-      setAccountDetails(null);
-    }
-  };
 
 
-    setLoading("data-set");
-    try {
-      await manageDataWithFreighter(publicKey, dataForm.name, dataForm.value);
-      setDataForm({ name: "", value: "" });
-      await refreshAccountDetails();
-      showToast("Account data submitted.");
-    } catch (err) {
-      showToast(err.message || "Could not set account data.", "error");
-    } finally {
-      setLoading("");
-    }
-  };
 
 
 
@@ -938,8 +767,6 @@ export default function App() {
     setOfferPrices({});
     setOfferResult(null);
     setTransactions([]);
-    setTrades([]);
-    setTradesNextCursor(null);
     setNextCursor(null);
     setPageCursors([null]);
     setHistoryError(null);
@@ -974,8 +801,6 @@ export default function App() {
       setOfferPrices({});
       setOfferResult(null);
       setTransactions([]);
-      setTrades([]);
-      setTradesNextCursor(null);
       setNextCursor(null);
       setPageCursors([null]);
       setHistoryError(null);
@@ -1000,18 +825,14 @@ export default function App() {
     }
   };
 
-  const handleSaveCustomNetwork = async (event) => {
+  const handleSaveCustomNetwork = (event) => {
     event.preventDefault();
-    setCustomNetworkChecking(true);
     try {
-      // The Horizon root must answer like Horizon before anything is saved.
-      const network = await saveVerifiedCustomNetwork(customNetworkForm);
+      const network = saveCustomNetwork(customNetworkForm);
       handleNetworkChange(network.id);
       showToast(`Saved and selected ${network.label}.`, "info");
     } catch (error) {
       showToast(error.message || "Could not save custom network.", "error");
-    } finally {
-      setCustomNetworkChecking(false);
     }
   };
 
@@ -1170,7 +991,9 @@ export default function App() {
       showToast(`Trustline for ${code} submitted.`);
       startTxWatch(result.hash);
     } catch (err) {
-      await handleSubmitFailure(err, err.message || "Change trust failed.");
+      trackFailedSubmit("changeTrust", err);
+      setTransactionFailure(err.transactionFailure ?? null);
+      showToast(err.message || "Change trust failed.", "error");
     } finally {
       submitGuardRef.current.end("trust");
       setLoading("");
@@ -1239,7 +1062,9 @@ export default function App() {
       showToast(`${asset.code} trustline removed.`);
       startTxWatch(result.hash);
     } catch (err) {
-      await handleSubmitFailure(err, err.message || `Could not remove the ${asset.code} trustline.`);
+      trackFailedSubmit("changeTrust", err);
+      setTransactionFailure(err.transactionFailure ?? null);
+      showToast(err.message || `Could not remove the ${asset.code} trustline.`, "error");
     } finally {
       submitGuardRef.current.end(guardKey);
       setLoading("");
@@ -1300,15 +1125,6 @@ export default function App() {
     ) {
       showToast("Text memos must be 28 UTF-8 bytes or fewer.", "error");
       return null;
-    }
-    if (sendForm.memoType === "hash") {
-      const normalizedHash = sendForm.memo.replace(/\s/g, "");
-      if (!normalizedHash) {
-        return showToast("Hash memo is required.", "error");
-      }
-      if (!/^[0-9a-fA-F]{64}$/.test(normalizedHash)) {
-        return showToast("Hash memos must be exactly 64 hexadecimal characters.", "error");
-      }
     }
 
     const selected = balances.find((b) => b.key === sendForm.assetKey);
@@ -1480,7 +1296,8 @@ export default function App() {
       );
       startTxWatch(result.hash);
     } catch (err) {
-      await handleSubmitFailure(err, err.message || "Payment failed.");
+      // Preserve form values if the user refuses to sign or submission fails.
+      showToast(err.message || "Payment failed.", "error");
     } finally {
       submitGuardRef.current.end("send");
       setLoading("");
@@ -1623,7 +1440,9 @@ export default function App() {
       showToast(`Path payment submitted · ${result.hash.slice(0, 12)}…`);
       startTxWatch(result.hash);
     } catch (err) {
-      await handleSubmitFailure(err, err.message || "Path payment failed.");
+      if (!err.preSign) trackFailedSubmit("pathPayment", err);
+      setTransactionFailure(err.transactionFailure ?? null);
+      showToast(err.message || "Path payment failed.", "error");
     } finally {
       submitGuardRef.current.end("path");
       setLoading("");
@@ -1665,7 +1484,7 @@ export default function App() {
   const refreshOfferData = async () => {
     const [nextBalances, nextOffers] = await Promise.all([
       getAccountBalances(publicKey),
-      getAccountOffers(publicKey).then((offers) => withOfferOriginalAmounts(offers)),
+      getAccountOffers(publicKey),
     ]);
     setBalances(nextBalances);
     setOfferList(nextOffers);
@@ -1675,8 +1494,7 @@ export default function App() {
     if (!publicKey) return showToast("Connect Freighter first.", "error");
     setLoadingOffers(true);
     try {
-      const offers = await getAccountOffers(publicKey);
-      setOfferList(await withOfferOriginalAmounts(offers));
+      setOfferList(await getAccountOffers(publicKey));
     } catch (err) {
       showToast(err.message || "Could not load active offers.", "error");
     } finally {
@@ -1759,71 +1577,8 @@ export default function App() {
     }
   };
 
-  const handleSacTransfer = async (e) => {
-    e.preventDefault();
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
-    const asset = balances.find((b) => b.key === sacForm.assetKey && !b.isNative);
-    if (!asset) return showToast("Choose a credit asset you hold.", "error");
-    if (!sacForm.destination || !sacForm.amount) {
-      return showToast("Destination and amount are required.", "error");
-    }
-    setLoading("sac");
-    try {
-      const result = await sendSacTransferWithFreighter({
-        publicKey,
-        destination: sacForm.destination,
-        amount: sacForm.amount,
-        asset: { isNative: false, code: asset.code, issuer: asset.issuer },
-        availableBalance: asset.balance,
-      });
-      showToast(`SAC transfer submitted · ${result.hash.slice(0, 12)}…`, "success", explorerTxUrl(result.hash));
-      setSacForm({ assetKey: "", destination: "", amount: "" });
-      refreshBalances();
-    } catch (err) {
-      await handleSubmitFailure(err, err.message || "SAC transfer failed.");
-    } finally {
-      setLoading("");
-    }
-  };
-
-  const handleInspectInnerEnvelope = () => {
-    try {
-      const info = inspectInnerEnvelope(feeBumpForm.innerXdr);
-      setInnerEnvelopeInfo(info);
-      setFeeBumpResult(null);
-    } catch (err) {
-      setInnerEnvelopeInfo(null);
-      showToast(err.message || "Invalid inner envelope.", "error");
-    }
-  };
-
-  const handleFeeBump = async (e) => {
-    e.preventDefault();
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
-    setLoading("fee-bump");
-    try {
-      const result = await feeBumpInnerEnvelopeWithFreighter(
-        publicKey,
-        feeBumpForm.innerXdr,
-        feeBumpForm.feePerOperation
-      );
-      setFeeBumpResult(result);
-      showToast(`Fee-bump submitted · ${result.hash.slice(0, 12)}…`, "success", explorerTxUrl(result.hash));
-    } catch (err) {
-      await handleSubmitFailure(err, err.message || "Fee-bump failed.");
-    } finally {
-      setLoading("");
-    }
-  };
-
   const handleCancelOffer = async (offer) => {
     if (!publicKey) return showToast("Connect Freighter first.", "error");
-    if (!describeOfferFill(offer).cancellable) {
-      return showToast(
-        `Offer ${offer.offerId} has no readable open amount, so it cannot be cancelled here.`,
-        "error"
-      );
-    }
 
     setLoading(`offer-cancel-${offer.offerId}`);
     try {
@@ -2089,11 +1844,10 @@ export default function App() {
     labInfo?.network?.contract?.kitewell,
     registerForm.name.trim(),
   ]);
-  const registerSimulationReady = isSimulationReady(
-    simulationFees,
-    simulatedRegisterKey,
-    currentRegisterSimulationKey
-  );
+  const registerSimulationReady =
+    Boolean(simulationFees) &&
+    !simulationFees.error &&
+    simulatedRegisterKey === currentRegisterSimulationKey;
   const historyAssets = [
     ...new Set(
       visibleTransactions
@@ -2722,6 +2476,22 @@ export default function App() {
       }
     }
   };
+
+  useEffect(() => () => stopOfferWatch(), [stopOfferWatch]);
+
+  const handleInspect = (event) => {
+    event.preventDefault();
+    setInspectError(null);
+    setInspectResult(null);
+    try {
+      setInspectResult(
+        decodeTransactionEnvelope(inspectForm.xdr, activeNetwork.passphrase)
+      );
+    } catch (e) {
+      setInspectError(e.message || "XDR could not be read.");
+    }
+  };
+
   const copyContractId = async (contractId) => {
     const result = await copyToClipboardResult(contractId);
     showToast(
@@ -2730,13 +2500,6 @@ export default function App() {
     );
   };
 
-  const copyDataValue = async (value) => {
-    const result = await copyToClipboardResult(formatDataValue(value));
-    showToast(
-      result.ok ? "Data value copied." : "Could not copy — select the value manually.",
-      result.ok ? "success" : "error"
-    );
-  };
   const handleDeploy = async () => {
     if (activeNetwork.id !== "TESTNET") {
       return showToast("Contract deploy is Testnet-only.", "error");
@@ -3504,12 +3267,8 @@ return (
                 required
               />
               <div className="section__row">
-                <button
-                  className="btn btn--secondary btn--sm"
-                  type="submit"
-                  disabled={customNetworkChecking}
-                >
-                  {customNetworkChecking ? "Checking Horizon…" : "Save custom network"}
+                <button className="btn btn--secondary btn--sm" type="submit">
+                  Save custom network
                 </button>
                 {getAvailableNetworks().some((network) => network.id === "CUSTOM") && (
                   <button
@@ -3731,41 +3490,6 @@ return (
                           </span>
                         </div>
                       </div>
-                      <div className="metadata-grid" style={{ marginTop: 12 }}>
-                        <span className="metadata-label">Data entries</span>
-                        {accountDetails.dataEntries?.length > 0 ? (
-                          accountDetails.dataEntries.map((entry) => {
-                            const isBinary = isBinaryDataValue(entry.value);
-                            const text = formatDataValue(entry.value);
-                            return (
-                              <div key={entry.name} className="data-entry-row">
-                                <span className="data-entry-name" style={{ width: "40%" }}>
-                                  {entry.name}
-                                </span>
-                                <span className="data-entry-value" style={{ width: "60%" }}>
-                                  {isBinary && (
-                                    <span className="data-entry-binary">Binary (hex)</span>
-                                  )}
-                                  {text}
-                                  {text && (
-                                    <button
-                                      type="button"
-                                      className="btn btn--ghost btn--sm"
-                                      onClick={() => copyDataValue(entry.value)}
-                                    >
-                                      Copy
-                                    </button>
-                                  )}
-                                </span>
-                              </div>
-                            );
-                          })
-                        ) : (
-                          <span className="muted" style={{ width: "60%" }}>
-                            No data entries
-                          </span>
-                        )}
-                      </div>
                       <p className="muted" role="status" style={{ marginTop: 8 }}>
                         {accountDetails.ledgerStatus?.message ?? "Ledger age unknown."}
                       </p>
@@ -3780,90 +3504,6 @@ return (
                       </a>
                     </div>
                   )}
-                  <div className="section__row">
-                    <button className="btn btn--secondary" type="button" onClick={handleDisconnect}>
-                      Disconnect
-                    </button>
-                    <button
-                      className="btn btn--secondary"
-                      type="button"
-                      onClick={handleDownloadAccountSnapshot}
-                      disabled={loading === "snapshot"}
-                      title="Download a JSON snapshot of this account"
-                    >
-                      {loading === "snapshot" ? (
-                        <>
-                          <Spinner /> Exporting…
-                        </>
-                      ) : (
-                        "Download account JSON"
-                      )}
-                    </button>
-                  </div>
-                  <form className="form" onSubmit={handleMergeAccount} style={{ marginTop: 16 }}>
-                    <h3 className="subhead">Merge account</h3>
-                    <p className="muted">
-                      Send all XLM to another account and close this one. The account can only be
-                      merged once it has no trustlines, offers, data entries, or created claimable
-                      balances.
-                    </p>
-                    {mergeBlockers.length > 0 && (
-                      <div className="info-box info-box--warning" role="alert">
-                        <span className="eyebrow">Merge blocked</span>
-                        <ul>
-                          {mergeBlockers.map((blocker) => (
-                            <li key={blocker}>{blocker}</li>
-                          ))}
-                        </ul>
-                      </div>
-                    )}
-                    <label className="label" htmlFor="merge-destination">
-                      Destination public key
-                    </label>
-                    <input
-                      id="merge-destination"
-                      className="input"
-                      value={mergeForm.destination}
-                      onChange={(e) =>
-                        setMergeForm((prev) => ({
-                          ...prev,
-                          destination: e.target.value,
-                        }))
-                      }
-                      placeholder="G..."
-                      required
-                    />
-                    <label className="label" htmlFor="merge-retype">
-                      Retype destination public key
-                    </label>
-                    <input
-                      id="merge-retype"
-                      className="input"
-                      value={mergeForm.retypeDestination}
-                      onChange={(e) =>
-                        setMergeForm((prev) => ({
-                          ...prev,
-                          retypeDestination: e.target.value,
-                        }))
-                      }
-                      placeholder="G..."
-                      required
-                    />
-                    <button
-                      className="btn btn--primary"
-                      type="submit"
-                      disabled={loading === "merge" || mergeBlockers.length > 0}
-                    >
-                      {loading === "merge" ? (
-                        <>
-                          <Spinner /> Merging…
-                        </>
-                      ) : (
-                        "Merge account"
-                      )}
-                    </button>
-                  </form>
-
                   <div className="info-box">
                     <span className="eyebrow">Sponsorships given</span>
                     {sponsorshipsError ? (
@@ -4269,43 +3909,6 @@ return (
                   ))}
                 </div>
               )}
-
-              <div className="section">
-                <h3 className="subhead">Claimable balances you can claim</h3>
-                {claimableToClaim.length > 0 ? (
-                  <ul className="balance-list">
-                    {claimableToClaim.map((balance) => (
-                      <li key={balance.id} className="balance-row">
-                        <div>
-                          <strong>{balance.amount} {balance.asset}</strong>
-                          {balance.claimStatus === "not-yet" ? (
-                            <span className="muted">
-                              Not yet claimable — opens{" "}
-                              {new Date(balance.claimOpensAt).toLocaleString()}
-                            </span>
-                          ) : balance.claimStatus === "claimable" ? (
-                            <span className="muted">Claimable now</span>
-                          ) : (
-                            <span className="muted">Claim status unknown</span>
-                          )}
-                        </div>
-                        {balance.claimStatus === "claimable" && (
-                          <button
-                            className="btn btn--primary btn--sm"
-                            type="button"
-                            onClick={() => handleClaimClaimable(balance)}
-                            disabled={loading === `claimable-${balance.id}`}
-                          >
-                            {loading === `claimable-${balance.id}` ? "Claiming…" : "Claim"}
-                          </button>
-                        )}
-                      </li>
-                    ))}
-                  </ul>
-                ) : (
-                  <p className="muted">No claimable balances you can claim.</p>
-                )}
-              </div>
 
               <div className="section">
                 <h3 className="subhead">Claimable balances you created</h3>
@@ -5409,21 +5012,16 @@ return (
                             <div>
                               <strong>Offer {offer.offerId}</strong>
                               <p className="muted">
-                                Sell {assetLabel(offer.selling)} for{" "}
+                                Sell {offer.amount} {assetLabel(offer.selling)} for{" "}
                                 {assetLabel(offer.buying)} at{" "}
                                 {offer.priceNumerator}/{offer.priceDenominator}
                               </p>
-                              <OfferFillSummary
-                                offer={offer}
-                                assetLabel={assetLabel(offer.selling)}
-                              />
                             </div>
                             <button
                               className="btn btn--secondary btn--sm"
                               type="button"
                               onClick={() => handleCancelOffer(offer)}
                               disabled={
-                                !describeOfferFill(offer).cancellable ||
                                 loading === `offer-cancel-${offer.offerId}`
                               }
                             >
@@ -6291,28 +5889,6 @@ return (
                                 {formatSimulationFee(simulationFees.totalFee)}
                               </span>
                             </div>
-                          </div>
-                          <div>
-                            <span className="metadata-label">
-                              Authorization entries
-                            </span>
-                            {(simulationFees.authAddresses || []).length > 0 ? (
-                              <ul>
-                                {simulationFees.authAddresses.map((address) => (
-                                  <li key={address}>
-                                    <code>{address}</code>{" "}
-                                    {address === publicKey
-                                      ? "(connected wallet)"
-                                      : "(someone else's)"}
-                                  </li>
-                                ))}
-                              </ul>
-                            ) : (
-                              <p className="muted">
-                                Connected wallet ({shortenAddress(publicKey)}) is
-                                the only signer.
-                              </p>
-                            )}
                           </div>
                           <p className="muted">
                             Simulation does not submit. Press Sign &amp; register to sign
@@ -7842,62 +7418,6 @@ return (
                       )}
                     </div>
                   ))}
-                  <div className="subhead">Send SAC asset balance</div>
-                  <form className="form" onSubmit={handleSacTransfer}>
-                    <label className="label" htmlFor="sac-asset">Credit asset</label>
-                    <select id="sac-asset" className="input" value={sacForm.assetKey} onChange={(e) => setSacForm({ ...sacForm, assetKey: e.target.value })}>
-                      <option value="">Choose held credit asset</option>
-                      {balances.filter((b) => !b.isNative).map((b) => (
-                        <option key={b.key} value={b.key}>{b.code} · {b.balance}</option>
-                      ))}
-                    </select>
-                    <label className="label" htmlFor="sac-destination">Destination</label>
-                    <input id="sac-destination" className="input" placeholder="G…" value={sacForm.destination} onChange={(e) => setSacForm({ ...sacForm, destination: e.target.value })} required />
-                    <label className="label" htmlFor="sac-amount">Amount</label>
-                    <input id="sac-amount" className="input" type="number" step="0.0000001" min="0.0000001" value={sacForm.amount} onChange={(e) => setSacForm({ ...sacForm, amount: e.target.value })} required />
-                    <button className="btn btn--primary" type="submit" disabled={loading === "sac" || requireWallet}>
-                      {loading === "sac" ? <><Spinner /> Signing in Freighter…</> : "Send SAC transfer"}
-                    </button>
-                  </form>
-
-                  <div className="subhead">Fee-bump a pasted envelope</div>
-                  <form className="form" onSubmit={handleFeeBump}>
-                    <label className="label" htmlFor="inner-xdr">Inner envelope XDR</label>
-                    <textarea id="inner-xdr" className="input" rows="5" value={feeBumpForm.innerXdr} onChange={(e) => { setFeeBumpForm({ ...feeBumpForm, innerXdr: e.target.value }); setInnerEnvelopeInfo(null); }} placeholder="Paste inner transaction envelope" />
-                    <button className="btn btn--secondary" type="button" onClick={handleInspectInnerEnvelope} disabled={!feeBumpForm.innerXdr.trim()}>Inspect envelope</button>
-                    {innerEnvelopeInfo && (
-                      <div className="info-box">
-                        <span className="eyebrow">Inner transaction</span>
-                        <code>Source: {innerEnvelopeInfo.source}</code>
-                        <code>Inner fee: {innerEnvelopeInfo.fee}</code>
-                        <code>Operations: {innerEnvelopeInfo.operationCount}</code>
-                      </div>
-                    )}
-                    <label className="label" htmlFor="fee-per-operation">Fee per operation (stroops)</label>
-                    <input id="fee-per-operation" className="input" type="number" min="1" step="1" value={feeBumpForm.feePerOperation} onChange={(e) => setFeeBumpForm({ ...feeBumpForm, feePerOperation: e.target.value })} required />
-                    <button className="btn btn--primary" type="submit" disabled={loading === "fee-bump" || requireWallet}>Build & submit fee-bump</button>
-                  </form>
-                  {feeBumpResult && (
-                    <div className="info-box">
-                      <span className="eyebrow">Fee-bump submitted</span>
-                      <code>{feeBumpResult.hash}</code>
-                    </div>
-                  )}
-
-                  {lastRegisterTx && (
-                    <div className="info-box">
-                      <span className="eyebrow">Register tx</span>
-                      <code>{lastRegisterTx.hash}</code>
-                      <a
-                        href={explorerTxUrl(lastRegisterTx.hash)}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="text-link"
-                      >
-                        Explorer ↗
-                      </a>
-                    </div>
-                  )}
                 </div>
               )}
             </div>
@@ -7955,7 +7475,6 @@ return (
                         <div className="tx-item__addr muted">
                           Price: {price}
                         </div>
-                        <TradeSettlement trade={trade} network={activeNetwork} />
                         {tradeTime && (
                           <time
                             className="tx-item__time"

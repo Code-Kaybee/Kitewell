@@ -70,6 +70,8 @@ const {
   isTxBadSeqFailure,
   buildSacTransferTransaction,
   inspectInnerEnvelope,
+  setPausedWithFreighter,
+  unregisterBuilderWithFreighter,
 } = await import("./freighter");
 
 const CONTRACT_ID =

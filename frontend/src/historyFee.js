@@ -34,6 +34,7 @@ export function mapTransactionFee(transaction) {
   const fee = parseWhole(record.fee_charged);
   const operations = parseWhole(record.operation_count);
   return {
+    ...mapTransactionSources(record),
     fee_charged: fee === null ? null : fee.toString(),
     operation_count: operations === null ? null : Number(operations),
     fee_bumped: Boolean(record.fee_bump_transaction || record.inner_transaction),
