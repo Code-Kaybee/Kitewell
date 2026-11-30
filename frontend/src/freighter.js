@@ -30,7 +30,10 @@ import {
 } from "./stellar";
 import { getTransactionFailure, parseHorizonError } from "./horizonErrorParse";
 import { formatTrustlineLimit } from "./trustlineLimitFormat";
-import { parseSimulationFees } from "./simulationFees";
+import {
+  parseSimulationAuthorizationAddresses,
+  parseSimulationFees,
+} from "./simulationFees";
 import { pageBuilderAddresses } from "./builderDirectory";
 import { getFeePerOperation } from "./feeSetting";
 import { createKitewellClient } from "./kitewellClient";
@@ -677,6 +680,9 @@ export async function simulateRegisterBuilder(publicKey, contractId, name) {
       fees.error || !hasReturnValue
         ? null
         : StellarSdk.scValToNative(simulation.result.retval),
+    authAddresses: parseSimulationAuthorizationAddresses(
+      simulation?.result?.auth
+    ),
   };
 }
 
