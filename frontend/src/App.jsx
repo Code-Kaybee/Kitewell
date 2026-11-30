@@ -55,6 +55,7 @@ import {
   downloadFailedSubmitLog,
 } from "./failedSubmitLog";
 import { copyToClipboardResult } from "./copyToClipboardResult";
+import { TransactionSources } from "./TransactionSources";
 import { shortenAddress } from "./addressFormat";
 import { generateAddressQrCode } from "./addressQr";
 import {
@@ -140,7 +141,7 @@ import {
   getAvailableNetworks,
   isFriendbotAvailable,
   removeCustomNetwork,
-  saveCustomNetwork,
+  saveVerifiedCustomNetwork,
   setActiveNetwork,
 } from "./network";
 import { validateAssetCode } from "./validateAssetCode";
@@ -1142,14 +1143,18 @@ export default function App() {
     }
   };
 
-  const handleSaveCustomNetwork = (event) => {
+  const handleSaveCustomNetwork = async (event) => {
     event.preventDefault();
+    setCustomNetworkChecking(true);
     try {
-      const network = saveCustomNetwork(customNetworkForm);
+      // The Horizon root must answer like Horizon before anything is saved.
+      const network = await saveVerifiedCustomNetwork(customNetworkForm);
       handleNetworkChange(network.id);
       showToast(`Saved and selected ${network.label}.`, "info");
     } catch (error) {
       showToast(error.message || "Could not save custom network.", "error");
+    } finally {
+      setCustomNetworkChecking(false);
     }
   };
 
@@ -3413,8 +3418,12 @@ export default function App() {
                 required
               />
               <div className="section__row">
-                <button className="btn btn--secondary btn--sm" type="submit">
-                  Save custom network
+                <button
+                  className="btn btn--secondary btn--sm"
+                  type="submit"
+                  disabled={customNetworkChecking}
+                >
+                  {customNetworkChecking ? "Checking Horizon…" : "Save custom network"}
                 </button>
                 {getAvailableNetworks().some((network) => network.id === "CUSTOM") && (
                   <button
