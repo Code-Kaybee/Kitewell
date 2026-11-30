@@ -42,7 +42,11 @@ vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
 });
 
 const StellarSdk = await import("@stellar/stellar-sdk");
-const { formatSimulationFee, parseSimulationFees } = await import(
+const {
+  formatSimulationFee,
+  isSimulationReady,
+  parseSimulationFees,
+} = await import(
   "./simulationFees"
 );
 const {
@@ -103,6 +107,23 @@ describe("parseSimulationFees", () => {
     });
     expect(formatSimulationFee(fees.resourceFee)).toBe("unavailable");
   });
+
+  it("only enables signing after a successful simulation for current inputs", () => {
+    const formKey = JSON.stringify(["wallet", "network", "contract", "name"]);
+
+    expect(
+      isSimulationReady(
+        { error: "Contract error" },
+        formKey,
+        formKey
+      )
+    ).toBe(false);
+    expect(isSimulationReady(null, formKey, formKey)).toBe(false);
+    expect(isSimulationReady({ error: null }, formKey, formKey)).toBe(true);
+    expect(isSimulationReady({ error: null }, "old-inputs", formKey)).toBe(
+      false
+    );
+  });
 });
 
 describe("simulateRegisterBuilder", () => {
@@ -127,6 +148,7 @@ describe("simulateRegisterBuilder", () => {
       resourceFee: "4321",
       totalFee: "4421",
       returnValue: "registered",
+      authAddresses: [],
     });
     expect(sorobanServerMock.simulateTransaction).toHaveBeenCalledTimes(1);
     // Simulation is read-only: no Freighter prompt, no submission.

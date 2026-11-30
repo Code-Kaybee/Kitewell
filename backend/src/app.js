@@ -200,6 +200,7 @@ export function createApp({ horizon, env = process.env } = {}) {
 
       // Embeds each payment's transaction record, the source of fee and
       // operation count. Stubbed builders may not implement `join`.
+      // Embeds each payment's transaction record when supported
       if (typeof request.join === "function") {
         request = request.join("transactions");
       }
@@ -228,7 +229,7 @@ export function createApp({ horizon, env = process.env } = {}) {
                 memo_bytes: p.transaction.memo_bytes ?? null,
               }
             : {}),
-          explorerUrl: `${network.explorerBase}/tx/${p.transaction_hash}`,
+          explorerUrl: `${network.explorerBase || EXPLORER_BASE}/tx/${p.transaction_hash}`,
         }));
 
       // A full page of raw records means there may be older ones; the cursor
