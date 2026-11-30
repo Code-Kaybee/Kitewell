@@ -70,7 +70,7 @@ import {
 } from "./contractStatus";
 import "./App.css";
 import { formatHistoryFee } from "./historyFee";
-import { TransactionFailureNotice } from "./TransactionFailureNotice";
+import TransactionFailureNotice from "./TransactionFailureNotice";
 import { saveFeeSetting, loadFeeSetting } from "./feeSetting";
 import { createSubmitGuard } from "./submitGuard";
 
