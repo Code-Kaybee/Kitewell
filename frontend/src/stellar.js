@@ -363,27 +363,37 @@ export function validateDataValue(value) {
   return normalized;
 }
 
-export function formatDataValue(value) {
-  if (value == null) return "";
-
-  let bytes;
+function dataValueBytes(value) {
+  if (value == null) return new Uint8Array();
   if (typeof value === "string") {
     try {
       const binary = atob(value);
-      bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+      return Uint8Array.from(binary, (char) => char.charCodeAt(0));
     } catch {
-      bytes = new TextEncoder().encode(value);
+      return new TextEncoder().encode(value);
     }
-  } else if (value instanceof Uint8Array) {
-    bytes = value;
-  } else {
-    bytes = new TextEncoder().encode(String(value));
   }
+  if (value instanceof Uint8Array) return value;
+  return new TextEncoder().encode(String(value));
+}
 
+export function formatDataValue(value) {
+  const bytes = dataValueBytes(value);
   try {
     return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   } catch {
     return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  }
+}
+
+/** True when the value is not valid UTF-8 and is therefore shown as hex. */
+export function isBinaryDataValue(value) {
+  const bytes = dataValueBytes(value);
+  try {
+    new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return false;
+  } catch {
+    return true;
   }
 }
 
@@ -465,6 +475,30 @@ export function mergeBlockersFromAccount(account) {
         .map((offer) => offer.id)
         .filter(Boolean)
         .join(", ") || `${offers.length} open offer(s)`}`
+    );
+  }
+
+  const dataEntries = Array.isArray(account?.dataEntries)
+    ? account.dataEntries
+    : [];
+  if (dataEntries.length) {
+    blockers.push(
+      `Data entries: ${dataEntries
+        .map((entry) => entry.name)
+        .filter(Boolean)
+        .join(", ") || `${dataEntries.length} data entr${dataEntries.length === 1 ? "y" : "ies"}`}`
+    );
+  }
+
+  const createdClaimableBalances = Array.isArray(account?.createdClaimableBalances)
+    ? account.createdClaimableBalances
+    : [];
+  if (createdClaimableBalances.length) {
+    blockers.push(
+      `Created claimable balances: ${createdClaimableBalances
+        .map((balance) => balance.id)
+        .filter(Boolean)
+        .join(", ") || `${createdClaimableBalances.length} claimable balance(s)`}`
     );
   }
 
@@ -1202,6 +1236,140 @@ export async function getAccountOffers(publicKey, options = {}) {
   }, options);
 }
 
+const STROOPS_PER_UNIT = 10000000n;
+
+/** Read a Horizon amount as stroops, or null when it is not a valid amount. */
+function amountToStroops(value) {
+  const text = String(value ?? "").trim();
+  const match = /^(\d+)(?:\.(\d{1,7}))?$/.exec(text);
+  if (!match) return null;
+  return (
+    BigInt(match[1]) * STROOPS_PER_UNIT +
+    BigInt((match[2] ?? "").padEnd(7, "0"))
+  );
+}
+
+/** Render stroops the way Horizon prints an amount (7 decimal places). */
+function formatStroops(stroops) {
+  const negative = stroops < 0n;
+  const absolute = negative ? -stroops : stroops;
+  const whole = absolute / STROOPS_PER_UNIT;
+  const fraction = absolute % STROOPS_PER_UNIT;
+  return `${negative ? "-" : ""}${whole}.${fraction.toString().padStart(7, "0")}`;
+}
+
+function tradeSideMatchesAsset(trade, side, asset) {
+  const type = trade?.[`${side}_asset_type`];
+  if (!type) return false;
+  if (asset?.isNative) return type === "native";
+  if (!asset?.code) return false;
+  return (
+    type !== "native" &&
+    trade[`${side}_asset_code`] === asset.code &&
+    trade[`${side}_asset_issuer`] === asset.issuer
+  );
+}
+
+async function fetchOfferTradesFromHorizon(offerId) {
+  const response = await fetch(
+    `${getActiveNetwork().horizonUrl}/offers/${encodeURIComponent(offerId)}/trades?limit=200`
+  );
+  if (!response.ok) throw new Error("Could not load the offer's fills.");
+  return response.json();
+}
+
+/**
+ * The amount an open offer started with: what is still open plus the offer's
+ * own fills, read from Horizon. Never estimated from the order book.
+ *
+ * @returns {Promise<string|null>} The original amount, or null when it cannot
+ *   be read (or the offer's open amount is missing).
+ */
+export async function getOfferOriginalAmount(offer, options = {}) {
+  const openAmount = offer?.amount ?? null;
+  if (openAmount === null) return null;
+  const openStroops = amountToStroops(openAmount);
+  if (openStroops === null) return null;
+
+  const offerId = offer?.offerId ?? offer?.id;
+  if (offerId === undefined || offerId === null) return null;
+
+  const fetchOfferTrades = options.fetchOfferTrades ?? fetchOfferTradesFromHorizon;
+  let page;
+  try {
+    page = await fetchOfferTrades(String(offerId), options.signal);
+  } catch {
+    return null;
+  }
+
+  let filledStroops = 0n;
+  for (const trade of page?.records ?? []) {
+    const side = tradeSideMatchesAsset(trade, "base", offer.selling)
+      ? "base"
+      : tradeSideMatchesAsset(trade, "counter", offer.selling)
+        ? "counter"
+        : null;
+    if (!side) continue;
+    const amount = amountToStroops(trade[`${side}_amount`]);
+    if (amount !== null) filledStroops += amount;
+  }
+
+  return formatStroops(openStroops + filledStroops);
+}
+
+/** Add each offer's `originalAmount`; an unreadable one stays null. */
+export async function withOfferOriginalAmounts(offers = [], options = {}) {
+  const list = Array.isArray(offers) ? offers : [];
+  return Promise.all(
+    list.map(async (offer) => ({
+      ...offer,
+      originalAmount: await getOfferOriginalAmount(offer, options),
+    }))
+  );
+}
+
+/**
+ * Describe how much of an open offer has filled. Only the offer's own data is
+ * used: its open amount and the original read from its fills.
+ */
+export function describeOfferFill(offer) {
+  const remaining = offer?.amount ?? null;
+  if (remaining === null) {
+    return {
+      state: "unknown",
+      remaining: null,
+      original: null,
+      filled: null,
+      cancellable: false,
+    };
+  }
+
+  const remainingStroops = amountToStroops(remaining);
+  const original = offer?.originalAmount ?? null;
+  const originalStroops = original === null ? null : amountToStroops(original);
+
+  if (remainingStroops === null || originalStroops === null) {
+    return {
+      state: "original-unknown",
+      remaining: String(remaining),
+      original: null,
+      filled: null,
+      cancellable: true,
+    };
+  }
+
+  const filledStroops =
+    originalStroops > remainingStroops ? originalStroops - remainingStroops : 0n;
+  const described = {
+    remaining: formatStroops(remainingStroops),
+    original: formatStroops(originalStroops),
+    filled: formatStroops(filledStroops),
+    cancellable: true,
+  };
+
+  return { state: filledStroops === 0n ? "open" : "partial", ...described };
+}
+
 function positivePricePart(value, label) {
   const text = String(value ?? "").trim();
   if (!/^\d+$/.test(text)) {
@@ -1384,10 +1552,57 @@ export function liquidityPoolWithdraw(poolId, amount, minAmountA, minAmountB) {
  *   mapped records plus the cursor for the next page (null on the last page).
  */
 /** List an account's trades separately from its payments. */
-export async function getTrades(publicKey, limit = 15, cursor) {
+/** Parse the operation TOID out of a Horizon trade id, or null. */
+export function tradeOperationId(trade) {
+  const raw = String(trade?.id ?? "").split("-")[0].trim();
+  if (!/^\d+$/.test(raw)) return null;
+  return raw;
+}
+
+/** The ledger a trade closed in, read from its operation TOID. */
+export function tradeLedger(trade) {
+  const operationId = tradeOperationId(trade);
+  if (!operationId) return null;
+  const ledger = BigInt(operationId) >> 32n;
+  return ledger > 0n && ledger <= 4294967295n ? Number(ledger) : null;
+}
+
+/**
+ * Explorer link for the transaction that settled a trade on the selected
+ * network. Horizon trade records carry no hash, so a trade whose hash could
+ * not be read has no link.
+ */
+export function tradeExplorerLink(trade, network = getActiveNetwork()) {
+  const hash = trade?.transaction_hash;
+  if (!hash) return null;
+  if (network?.explorerBase) return `${network.explorerBase}/tx/${hash}`;
+  return `${network.horizonUrl}/transactions/${hash}`;
+}
+
+async function fetchOperationFromHorizon(operationId) {
+  const response = await fetch(
+    `${getActiveNetwork().horizonUrl}/operations/${operationId}`
+  );
+  if (!response.ok) throw new Error("Could not load the trade operation.");
+  return response.json();
+}
+
+async function readTradeHash(trade, fetchOperation) {
+  const operationId = tradeOperationId(trade);
+  if (!operationId) return null;
+  try {
+    const operation = await fetchOperation(operationId);
+    return operation?.transaction_hash ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function getTrades(publicKey, limit = 15, cursor, options = {}) {
   if (!publicKey || typeof publicKey !== "string") {
     throw new Error("Public key is required.");
   }
+  const { fetchOperation = fetchOperationFromHorizon } = options;
 
   let builder = getServer()
     .trades()
@@ -1400,10 +1615,13 @@ export async function getTrades(publicKey, limit = 15, cursor) {
   }
 
   const response = await builder.call();
+  const trades = response.records || [];
 
-  return {
-    records: response.records.map((trade) => ({
+  const records = await Promise.all(
+    trades.map(async (trade) => ({
       id: trade.id,
+      ledger: tradeLedger(trade),
+      transaction_hash: await readTradeHash(trade, fetchOperation),
       ledger_close_time: trade.ledger_close_time,
       offer_id: trade.offer_id,
       base_account: trade.base_account,
@@ -1418,10 +1636,13 @@ export async function getTrades(publicKey, limit = 15, cursor) {
       counter_asset_issuer: trade.counter_asset_issuer,
       price: trade.price,
       base_is_seller: trade.base_is_seller,
-    })),
-    nextCursor: response.records.length > 0
-      ? response.records[response.records.length - 1].paging_token
-      : null,
+    }))
+  );
+
+  return {
+    records,
+    nextCursor:
+      trades.length > 0 ? trades[trades.length - 1].paging_token : null,
   };
 }
 
@@ -1926,3 +2147,95 @@ export {
   listEnvelopeSignatures,
   summarizeEnvelopeSignatures,
 } from "./multisigEnvelope";
+
+// --- restored after a bad merge dropped these declarations ---
+
+/**
+ * Classify a claim predicate for display.
+ *
+ * Returns `claimable` when the predicate can be satisfied now, `not-yet` when
+ * it is gated behind a future absolute time (with `opensAt` set to that ISO
+ * time), and `unknown` for any predicate this lab cannot read. An unreadable
+ * predicate must never be offered a claim button.
+ *
+ * @param {object|null|undefined} predicate Horizon claim predicate.
+ * @param {number} [nowMs] Current time in ms (injectable for tests).
+ * @returns {{ status: "claimable"|"not-yet"|"unknown", opensAt: string|null }}
+ */
+export function classifyClaimPredicate(predicate, nowMs = Date.now()) {
+  if (!predicate || typeof predicate !== "object") {
+    return { status: "unknown", opensAt: null };
+  }
+
+  if (predicate.unconditional === true) {
+    return { status: "claimable", opensAt: null };
+  }
+  // not-before: { not: { abs_before: ISO } } opens once that time passes.
+  if (
+    predicate.not &&
+    typeof predicate.not === "object" &&
+    predicate.not.abs_before
+  ) {
+    const opensMs = Date.parse(predicate.not.abs_before);
+    if (Number.isNaN(opensMs)) return { status: "unknown", opensAt: null };
+    return opensMs <= nowMs
+      ? { status: "claimable", opensAt: null }
+      : { status: "not-yet", opensAt: new Date(opensMs).toISOString() };
+  }
+
+  // before-absolute: { abs_before: ISO } claimable only until that time.
+  if (predicate.abs_before) {
+    const closesMs = Date.parse(predicate.abs_before);
+    if (Number.isNaN(closesMs)) return { status: "unknown", opensAt: null };
+    return closesMs > nowMs
+      ? { status: "claimable", opensAt: null }
+      : { status: "unknown", opensAt: null };
+  }
+
+  return { status: "unknown", opensAt: null };
+}
+
+/** Resolve the connected account's claimant predicate status for a balance. */
+export function claimStatusForAccount(balance, publicKey, nowMs = Date.now()) {
+  const claimants = Array.isArray(balance?.claimants) ? balance.claimants : [];
+  const claimant = claimants.find((entry) => entry?.destination === publicKey);
+  if (!claimant) return { status: "unknown", opensAt: null };
+  return classifyClaimPredicate(claimant.predicate, nowMs);
+}
+
+export async function getClaimableBalancesForClaimant(publicKey) {
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+    throw new Error("Connect a valid Freighter address first.");
+  }
+
+  const page = await getServer()
+    .claimableBalances()
+    .claimant(publicKey)
+    .limit(200)
+    .order("desc")
+    .call();
+
+  return (page.records || []).map((balance) => {
+    const { status, opensAt } = claimStatusForAccount(balance, publicKey);
+    return {
+      id: balance.id,
+      asset:
+        balance.asset === "native"
+          ? "XLM"
+          : `${balance.asset_code || balance.asset}`,
+      assetCode: balance.asset_code,
+      assetIssuer: balance.asset_issuer,
+      amount: balance.amount,
+      claimants: balance.claimants || [],
+      sponsor: balance.sponsor || null,
+      claimStatus: status,
+      claimOpensAt: opensAt,
+    };
+  });
+}
+
+/** Load all open offers owned by the connected account from Horizon. */
+/**
+ * Load and normalize the active offers for a Stellar account.
+ */
+/** Read every open offer for an account, paging through Horizon. */
