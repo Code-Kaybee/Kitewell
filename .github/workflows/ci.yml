@@ -126,3 +126,63 @@ jobs:
 
       - name: Build all contract Wasm artifacts
         run: stellar contract build --manifest-path contracts/Cargo.toml --locked
+
+  coverage-ratchet:
+    name: Per-file coverage and ratchet
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository and PR base
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.13'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Collect frontend coverage
+        run: npm run test:coverage -w frontend
+
+      - name: Collect backend coverage
+        run: npm run test:coverage -w backend
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Set up Rust and LLVM tools
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - name: Collect contract coverage
+        run: mkdir -p coverage && cargo llvm-cov --manifest-path contracts/Cargo.toml --workspace --json --output-path coverage/contracts.json
+
+      - name: List changed files
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: git diff --name-only "$BASE_SHA...$GITHUB_SHA" > coverage/changed-files.txt
+
+      - name: Enforce per-file coverage ratchet
+        run: |
+          node --test scripts/coverage-ratchet.test.mjs
+          node scripts/coverage-ratchet.mjs check coverage/baseline.json coverage/changed-files.txt frontend/coverage/coverage-summary.json backend/coverage/coverage-summary.json coverage/contracts.json
+
+      - name: Upload coverage summaries
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: per-file-coverage
+          path: |
+            frontend/coverage/coverage-summary.json
+            frontend/coverage/lcov.info
+            backend/coverage/coverage-summary.json
+            backend/coverage/lcov.info
+            coverage/contracts.json
+            coverage/changed-files.txt

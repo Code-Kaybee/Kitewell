@@ -3,6 +3,10 @@ dist
 dist-ssr
 *.local
 target
+frontend/coverage
+backend/coverage
+coverage/*
+!coverage/baseline.json
 
 # Editor directories and files
 .vscode/*

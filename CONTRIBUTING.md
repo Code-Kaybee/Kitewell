@@ -44,6 +44,31 @@ npm test -w frontend -- .test.jsx                 # mounted DOM flows
 npm test -w frontend -- --exclude '**/*.test.jsx' # node tests
 ```
 
+## Per-file coverage ratchet
+
+CI runs frontend coverage with Vitest's V8 provider, backend coverage with
+`c8`/Node 22.13's V8 coverage, and contract coverage with `cargo llvm-cov`.
+It normalizes line counts for each source file, uploads the three raw reports,
+and fails when a changed existing file drops more than two percentage points
+below its baseline. A new covered source file must reach 20% line coverage.
+The report and line coverage must be reviewed together; this is not a global
+percentage target.
+
+Run the reports locally and intentionally refresh the committed baseline after
+reviewing the results:
+
+```bash
+npm ci
+npm run test:coverage -w frontend
+npm run test:coverage -w backend
+cargo llvm-cov --manifest-path contracts/Cargo.toml --workspace --json --output-path coverage/contracts.json
+npm run coverage:baseline
+```
+
+The baseline lives at `coverage/baseline.json`. CI compares only source files
+listed by `git diff` for the pull request, and skips deleted or renamed-away
+paths. Frontend test files and harness files are excluded from coverage.
+
 ## PR guidelines
 
 1. One issue per PR when possible
