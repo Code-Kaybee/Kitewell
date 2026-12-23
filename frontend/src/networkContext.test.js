@@ -236,6 +236,8 @@ describe("forbidden global network getters", () => {
       "paths.js",
       "sep10WebAuth.js",
       "sponsorshipRevoke.js",
+      // Test-only helper: the wallet stub follows the Lab's selected network.
+      "walletTestUtils.js",
     ]);
     const offenders = [];
     for (const file of files) {

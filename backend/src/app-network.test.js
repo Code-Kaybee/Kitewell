@@ -213,3 +213,81 @@ test("a Futurenet 404 keeps Horizon's not-found status", async (t) => {
     "Account not found on Futurenet. Fund with Friendbot first.",
   );
 });
+
+const TESTNET_ID = "CCWLNS5HECRJ2GM3Q6JZZDV334ZXYO6EKZLFPLQRXO6SUDAKMS4U3E3X";
+const FUTURENET_ID = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
+
+/** Read `/api/network` from an app whose contracts all run `wasmHash`. */
+async function networkInfo(t, env, path = "/api/network", headers = {}) {
+  const wasmHash = Buffer.alloc(32, 0xab);
+  const { xdr } = StellarSdk;
+  const val = xdr.LedgerEntryData.contractData(new xdr.ContractDataEntry({
+    ext: new xdr.ExtensionPoint(0),
+    contract: StellarSdk.Address.fromString(TESTNET_ID).toScAddress(),
+    key: xdr.ScVal.scvLedgerKeyContractInstance(),
+    durability: xdr.ContractDataDurability.persistent(),
+    val: xdr.ScVal.scvContractInstance(new xdr.ScContractInstance({
+      executable: xdr.ContractExecutable.contractExecutableWasm(wasmHash),
+      storage: null,
+    })),
+  }));
+  const app = createApp({ env, rpc: {
+    async getLedgerEntries() { return { entries: [{ val }] }; },
+    async simulateRead() { throw new Error("not used"); },
+  } });
+  const server = app.listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const response = await fetch(`http://127.0.0.1:${server.address().port}${path}`, { headers });
+  return { status: response.status, body: await response.json() };
+}
+
+test("GET /api/network describes the selected network and its own contract", async (t) => {
+  const env = testEnv({
+    KITEWELL_CONTRACT_ID_TESTNET: TESTNET_ID,
+    KITEWELL_CONTRACT_ID_FUTURENET: FUTURENET_ID,
+  });
+  const byDefault = await networkInfo(t, env);
+  assert.equal(byDefault.body.network, "TESTNET");
+  assert.equal(byDefault.body.horizonUrl, "https://horizon.test.invalid");
+  assert.deepEqual(byDefault.body.contract, {
+    kitewell: TESTNET_ID, status: "configured", wasmHash: "ab".repeat(32),
+  });
+
+  for (const [path, headers] of [
+    ["/api/network?network=FUTURENET", {}],
+    ["/api/network", { "x-kitewell-network": "FUTURENET" }],
+  ]) {
+    const { body } = await networkInfo(t, env, path, headers);
+    assert.equal(body.network, "FUTURENET");
+    assert.equal(body.horizonUrl, "https://horizon-futurenet.stellar.org");
+    assert.equal(body.passphrase, StellarSdk.Networks.FUTURENET);
+    assert.equal(body.contract.kitewell, FUTURENET_ID);
+  }
+  assert.equal((await networkInfo(t, env, "/api/network?network=MAINNET")).status, 400);
+});
+
+test("KITEWELL_CONTRACT_ID belongs to the server's default network only", async (t) => {
+  const env = testEnv({ NETWORK: "FUTURENET", KITEWELL_CONTRACT_ID: FUTURENET_ID });
+  assert.equal((await networkInfo(t, env)).body.contract.kitewell, FUTURENET_ID);
+  const testnet = await networkInfo(t, env, "/api/network?network=TESTNET");
+  assert.deepEqual(testnet.body.contract, { kitewell: null, status: "not_deployed", wasmHash: null });
+});
+
+test("the variable that names the network wins, with a warning", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
+  const env = testEnv({ KITEWELL_CONTRACT_ID: FUTURENET_ID, KITEWELL_CONTRACT_ID_TESTNET: TESTNET_ID });
+  assert.equal((await networkInfo(t, env)).body.contract.kitewell, TESTNET_ID);
+  assert.match(warn.mock.calls[0].arguments[0], /KITEWELL_CONTRACT_ID_TESTNET/);
+});
+
+test("two networks may use the same contract id", async (t) => {
+  const env = testEnv({ KITEWELL_CONTRACT_ID_TESTNET: TESTNET_ID, KITEWELL_CONTRACT_ID_FUTURENET: TESTNET_ID });
+  assert.equal((await networkInfo(t, env, "/api/network?network=FUTURENET")).body.contract.kitewell, TESTNET_ID);
+});
+
+for (const name of ["KITEWELL_CONTRACT_ID", "KITEWELL_CONTRACT_ID_TESTNET", "KITEWELL_CONTRACT_ID_FUTURENET"]) {
+  test(`an invalid ${name} stops startup and is named`, () => {
+    assert.throws(() => createApp({ env: testEnv({ [name]: VALID_ADDRESS }) }), new RegExp(`Invalid ${name} `));
+  });
+}

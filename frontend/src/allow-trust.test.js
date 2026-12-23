@@ -20,13 +20,15 @@ const {
   accountsCallMock: vi.fn(),
 }));
 
-vi.mock("@stellar/freighter-api", () => ({
+const freighterApi = {
   isConnected: vi.fn(),
   setAllowed: vi.fn(),
   getAddress: vi.fn(),
   getNetwork: vi.fn(),
   signTransaction: signTransactionMock,
-}));
+};
+const { installWalletStub } = await import("./walletTestUtils");
+installWalletStub(freighterApi);
 
 vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
   const actual = await importOriginal();

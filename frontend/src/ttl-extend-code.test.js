@@ -11,7 +11,7 @@ const { sorobanServerMock, signTransactionMock } = vi.hoisted(() => ({
   signTransactionMock: vi.fn(),
 }));
 
-vi.mock("@stellar/freighter-api", () => ({
+const freighterApi = {
   isConnected: vi.fn(),
   setAllowed: vi.fn(),
   getAddress: vi.fn(),
@@ -21,7 +21,9 @@ vi.mock("@stellar/freighter-api", () => ({
     return { network: active.id, networkPassphrase: active.passphrase };
   }),
   signTransaction: signTransactionMock,
-}));
+};
+const { installWalletStub } = await import("./walletTestUtils");
+installWalletStub(freighterApi);
 
 vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
   const actual = await importOriginal();
@@ -40,7 +42,8 @@ const StellarSdk = await import("@stellar/stellar-sdk");
 const { extendCodeTTL } = await import("./freighter");
 
 describe("extendCodeTTL", () => {
-  const mockPublicKey = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+  // A real keypair, so the wallet stub can sign for it.
+  const mockPublicKey = StellarSdk.Keypair.random().publicKey();
   const mockWasmHash = "a".repeat(64);
   const mockCurrentLedger = 1000;
   const mockExtendTo = 101000;
@@ -73,7 +76,7 @@ describe("extendCodeTTL", () => {
       .setTimeout(180)
       .build();
 
-    const signedXdr = realTransaction.toXDR();
+    realTransaction.toXDR();
 
     sorobanServerMock.getAccount.mockResolvedValue(mockAccount);
     sorobanServerMock.prepareTransaction.mockImplementation((tx) => Promise.resolve(tx));
@@ -82,9 +85,8 @@ describe("extendCodeTTL", () => {
       hash: "abc123def456",
     });
 
-    signTransactionMock.mockResolvedValue({
-      signedTxXdr: signedXdr,
-    });
+    // The wallet signs exactly the transaction it is given.
+    signTransactionMock.mockImplementation(async (xdr) => ({ signedTxXdr: xdr }));
 
     const result = await extendCodeTTL(
       mockPublicKey,

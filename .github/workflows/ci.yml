@@ -82,7 +82,8 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          # The sponsor ledger uses node:sqlite, available without a flag from 22.13.
+          node-version: '22.13'
           cache: 'npm'
 
       - name: Install dependencies

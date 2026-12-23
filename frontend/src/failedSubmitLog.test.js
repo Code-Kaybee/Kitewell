@@ -54,6 +54,29 @@ describe("createFailedSubmitLog", () => {
     expect(log.toJSON()).toBe("[]");
   });
 
+  it("records the decoded category and code for a Soroban failure", () => {
+    const log = createFailedSubmitLog();
+    log.record({
+      operationType: "register",
+      network: "TESTNET",
+      result: "Registration is paused by the lab admin. Unpause it to register.",
+      category: "contract",
+      code: 4,
+      time: new Date("2026-11-20T10:02:00.000Z"),
+    });
+
+    expect(log.list()).toEqual([
+      {
+        time: "2026-11-20T10:02:00.000Z",
+        operationType: "register",
+        network: "TESTNET",
+        result: "Registration is paused by the lab admin. Unpause it to register.",
+        category: "contract",
+        code: 4,
+      },
+    ]);
+  });
+
   it("clears the in-memory list without touching localStorage", () => {
     const log = createFailedSubmitLog({
       now: () => new Date("2026-11-20T12:00:00.000Z"),

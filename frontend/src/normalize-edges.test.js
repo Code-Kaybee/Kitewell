@@ -6,12 +6,12 @@ import { describe, expect, it, vi } from "vitest";
  * caller-supplied `label` in both error messages.
  *
  * This is a pure-validator suite: no Horizon, no Soroban RPC, no wallet.
- * `@stellar/freighter-api` is mocked so importing ./freighter stays inert,
+ * The wallet is an adapter stub (walletTestUtils) so importing ./freighter stays inert,
  * and the 7-decimal rule is asserted alongside the trim case to prove that
  * trimming never loosens precision.
  */
 
-vi.mock("@stellar/freighter-api", () => ({
+const freighterApi = {
   isConnected: vi.fn(),
   setAllowed: vi.fn(),
   getAddress: vi.fn(),
@@ -21,7 +21,9 @@ vi.mock("@stellar/freighter-api", () => ({
     return { network: active.id, networkPassphrase: active.passphrase };
   }),
   signTransaction: vi.fn(),
-}));
+};
+const { installWalletStub } = await import("./walletTestUtils");
+installWalletStub(freighterApi);
 
 const { normalizeAmount } = await import("./freighter");
 

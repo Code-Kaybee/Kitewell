@@ -21,8 +21,10 @@ export function networkParam(networkOrOptions) {
   return null;
 }
 
-export async function fetchNetworkInfo() {
-  const res = await fetch(`${API_BASE}/api/network`);
+/** Network configuration for `network`, or for the server's own when omitted. */
+export async function fetchNetworkInfo(network) {
+  const query = network ? `?${new URLSearchParams({ network })}` : "";
+  const res = await fetch(`${API_BASE}/api/network${query}`);
   if (!res.ok) throw new Error("Backend network endpoint failed");
   const data = await res.json();
   if (data && typeof data === "object") data.arrivedAt = Date.now();
@@ -65,6 +67,32 @@ export async function fetchHealth() {
   return res.json();
 }
 
+/** Open a short lived wallet session and submit an already signed inner envelope. */
+export async function requestSponsoredFeeBump(publicKey, innerXdr, network, signChallenge, { submit = true } = {}) {
+  const challengeResponse = await fetch(`${API_BASE}/api/sponsor/challenge/${encodeURIComponent(publicKey)}`);
+  const challenge = await challengeResponse.json().catch(() => ({}));
+  if (!challengeResponse.ok) throw new Error(challenge.error || "Sponsorship is unavailable.");
+  const signedChallenge = await signChallenge(challenge.xdr);
+  const sessionResponse = await fetch(`${API_BASE}/api/sponsor/session`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id: challenge.id, xdr: signedChallenge }),
+  });
+  const session = await sessionResponse.json().catch(() => ({}));
+  if (!sessionResponse.ok) throw new Error(session.error || "Could not open a sponsor session.");
+  const response = await fetch(`${API_BASE}/api/sponsor/fee-bump`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${session.token}` },
+    body: JSON.stringify({ innerXdr, network, submit }),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const error = new Error(data.error || "Sponsor refused the transaction.");
+    error.rule = data.rule;
+    throw error;
+  }
+  return data;
+}
+
 /** Read the latest ledger sequence directly from the selected Horizon. */
 export async function fetchLatestHorizonLedger(horizonUrl) {
   const base = String(horizonUrl || "").replace(/\/$/, "");
@@ -88,6 +116,105 @@ export async function fetchAccountViaApi(publicKey, network, options = {}) {
   if (!res.ok) throw new Error(data.error || "Account fetch failed");
   if (data && typeof data === "object") data.arrivedAt = Date.now();
   return data;
+}
+
+export async function fetchAccountsViaApi(addresses, network, options = {}) {
+  const unique = [...new Set(addresses)];
+  if (unique.length > 20) throw new Error("Watch at most 20 accounts at a time.");
+  const params = new URLSearchParams({ addresses: unique.join(",") });
+  if (network != null) params.set("network", network);
+
+  const response = await fetch(`${API_BASE}/api/accounts?${params}`, {
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  if (response.status === 404 || response.status === 405) {
+    return Promise.all(unique.map(async (address) => {
+      try {
+        return { address, account: await fetchAccountViaApi(address, network, options), error: null };
+      } catch (error) {
+        if (error?.name === "AbortError") throw error;
+        return { address, account: null, error: error.message || "Account read failed" };
+      }
+    }));
+  }
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || "Batch account fetch failed");
+  if (!Array.isArray(data.results)) throw new Error("Batch account response is invalid");
+  return data.results;
+}
+
+export async function fetchAccountsViaHorizon(addresses, horizonUrl, options = {}) {
+  const unique = [...new Set(addresses)];
+  if (unique.length > 20) throw new Error("Watch at most 20 accounts at a time.");
+  const base = String(horizonUrl || "").replace(/\/+$/, "");
+  if (!base) throw new Error("A Horizon URL is required to read watched accounts.");
+
+  return Promise.all(unique.map(async (address) => {
+    try {
+      const response = await fetch(`${base}/accounts/${encodeURIComponent(address)}`, {
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        return {
+          address,
+          account: null,
+          error: {
+            code: response.status === 404 ? "account_not_found" : "horizon_error",
+            message: data.detail || data.title || `Horizon account read failed (${response.status}).`,
+          },
+        };
+      }
+
+      const balances = (Array.isArray(data.balances) ? data.balances : []).map((balance) => {
+        if (balance.asset_type === "native") {
+          return {
+            key: "native",
+            code: "XLM",
+            issuer: null,
+            balance: balance.balance,
+            isNative: true,
+          };
+        }
+        if (balance.asset_type === "liquidity_pool_shares") {
+          return {
+            key: `pool:${balance.liquidity_pool_id}`,
+            code: "POOL",
+            issuer: null,
+            balance: balance.balance,
+            isNative: false,
+            isPoolShare: true,
+          };
+        }
+        return {
+          key: `${balance.asset_code}:${balance.asset_issuer}`,
+          code: balance.asset_code,
+          issuer: balance.asset_issuer,
+          balance: balance.balance,
+          isNative: false,
+        };
+      });
+
+      return {
+        address,
+        account: {
+          id: data.account_id || data.id,
+          balances,
+          subentryCount: data.subentry_count ?? 0,
+          signers: data.signers || [],
+          lastModifiedLedger: data.last_modified_ledger ?? null,
+        },
+        error: null,
+      };
+    } catch (error) {
+      if (error?.name === "AbortError") throw error;
+      return {
+        address,
+        account: null,
+        error: { code: "horizon_error", message: error.message || "Horizon account read failed." },
+      };
+    }
+  }));
 }
 
 export async function fetchPaymentsViaApi(publicKey, limit = 15, cursor, networkOrOptions = {}, options = {}) {

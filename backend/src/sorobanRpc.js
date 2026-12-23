@@ -47,10 +47,26 @@ export function contractInstanceKey(contractId) {
   );
 }
 
-/** Only the instance key determines contract status; builder entries may expire separately. */
-export async function contractStatus(client, contractId) {
+/** Hex hash of the Wasm an instance entry runs, or `null` when it cannot be read. */
+function instanceWasmHash(entry) {
+  try {
+    const executable = entry.val.contractData().val().instance().executable();
+    return Buffer.from(executable.wasmHash()).toString("hex");
+  } catch {
+    return null;
+  }
+}
+
+/** The instance's status and installed Wasm hash, from one ledger read. */
+export async function readContractInstance(client, contractId) {
   const response = await client.getLedgerEntries(contractInstanceKey(contractId));
-  if (response.entries?.length) return "configured";
+  const [entry] = response.entries ?? [];
+  if (entry) return { status: "configured", wasmHash: instanceWasmHash(entry) };
+  return { status: await missingInstanceStatus(client, contractId), wasmHash: null };
+}
+
+/** Only the instance key determines contract status; builder entries may expire separately. */
+async function missingInstanceStatus(client, contractId) {
   try {
     await client.simulateRead(contractId, "lab_name");
     return "configured";

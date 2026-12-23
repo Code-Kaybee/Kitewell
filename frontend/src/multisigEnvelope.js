@@ -4,9 +4,11 @@
  * the medium threshold is met. Kept separate from freighter.js so it loads on
  * its own.
  */
-import { getNetwork, signTransaction } from "@stellar/freighter-api";
 import * as StellarSdk from "@stellar/stellar-sdk";
-import { findNetworkByPassphrase, getActiveNetwork } from "./network";
+import { getActiveNetwork } from "./network";
+import { assertWalletNetwork, signTransactionWithWallet } from "./walletAdapter";
+import { rememberSignedSubmission } from "./inflightStore";
+import { submitClassicTransaction } from "./classicPipeline";
 
 function toBytes(value) {
   if (value instanceof Uint8Array) return value;
@@ -139,26 +141,12 @@ function assertPublicKey(publicKey) {
 }
 
 async function assertFreighterNetworkMatches() {
-  const lab = getActiveNetwork();
-  const freighter = await getNetwork();
-  if (freighter?.error) {
-    throw new Error(freighter.error.message || "Could not read the network from Freighter.");
-  }
-  const passphrase = freighter?.networkPassphrase;
-  if (!passphrase || passphrase === lab.passphrase) return;
-  const label = findNetworkByPassphrase(passphrase)?.label || freighter.network || "unknown";
-  throw new Error(
-    `Freighter is on ${label} but the lab is on ${lab.label}. Switch either side to match before signing.`
-  );
+  await assertWalletNetwork(currentPassphrase());
 }
 
+/** Sign through the active wallet adapter; the result is verified as signed by `publicKey`. */
 async function signWithFreighter(xdr, publicKey) {
-  const passphrase = currentPassphrase();
-  const result = await signTransaction(xdr, { networkPassphrase: passphrase, address: publicKey });
-  if (result.error || !result.signedTxXdr) {
-    throw new Error(result.error?.message || "Transaction signing was rejected in Freighter.");
-  }
-  return StellarSdk.TransactionBuilder.fromXDR(result.signedTxXdr, passphrase);
+  return signTransactionWithWallet(xdr, { address: publicKey, networkPassphrase: currentPassphrase() });
 }
 
 /** Parse a pasted multi-sig envelope on the lab's network. Fee bumps are refused. */
@@ -263,5 +251,17 @@ export async function submitMultisigEnvelope(envelopeXdr) {
       `Signature weight ${summary.totalWeight} is below the medium threshold (${summary.thresholds.medium}).`
     );
   }
-  return getServer().submitTransaction(parseMultisigEnvelope(summary.xdr));
+  const signed = parseMultisigEnvelope(summary.xdr);
+  const lab = getActiveNetwork();
+  rememberSignedSubmission(signed, {
+    label: "multisig",
+    networkPassphrase: lab.passphrase,
+    networkId: lab.id,
+  });
+  return submitClassicTransaction({
+    signed,
+    accountId: signed.source,
+    networkId: lab.id,
+    submit: (envelope) => getServer().submitTransaction(envelope),
+  });
 }

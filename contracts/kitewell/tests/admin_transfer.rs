@@ -1,21 +1,34 @@
 use kitewell::{Error, Kitewell, KitewellClient};
-use soroban_sdk::{testutils::Address as _, Address, Env};
+use soroban_sdk::{
+    testutils::{Address as _, Ledger as _},
+    Address, Env,
+};
+
+fn execute_latest(env: &Env, client: &KitewellClient, caller: &Address) {
+    let page = client.pending_actions(&0, &50);
+    let pending = page.get(page.len() - 1).expect("queued action");
+    env.ledger().with_mut(|info| {
+        info.sequence_number = pending.earliest_ledger;
+    });
+    client.execute(caller, &pending.id);
+}
 
 #[test]
 fn admin_transfer_happy_path() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &id);
     let admin = Address::generate(&env);
+    let id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &id);
     let new_admin = Address::generate(&env);
 
-    client.init(&admin);
     assert_eq!(client.get_admin(), Some(admin.clone()));
 
-    // Proposing does not move control: the current admin is still in charge.
+    // Proposing queues the change: the current admin is still in charge.
     assert!(client.try_propose_admin(&admin, &new_admin).is_ok());
     assert_eq!(client.get_admin(), Some(admin.clone()));
+    assert_eq!(client.get_pending_admin(), None);
+    execute_latest(&env, &client, &admin);
 
     // Only after the successor accepts does it become the live admin.
     assert!(client.try_accept_admin(&new_admin).is_ok());
@@ -29,13 +42,11 @@ fn admin_transfer_happy_path() {
 fn propose_rejected_for_non_admin() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &id);
     let admin = Address::generate(&env);
+    let id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &id);
     let other = Address::generate(&env);
     let new_admin = Address::generate(&env);
-
-    client.init(&admin);
 
     assert_eq!(
         client.try_propose_admin(&other, &new_admin),
@@ -49,11 +60,11 @@ fn propose_rejected_for_non_admin() {
 fn propose_rejected_before_init() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
+    let id = env.register(Kitewell, (Address::generate(&env),));
     let client = KitewellClient::new(&env, &id);
     let anyone = Address::generate(&env);
 
-    // With no admin stored, nobody can propose a successor.
+    // The constructor stored a different admin, so a stranger cannot propose.
     assert_eq!(
         client.try_propose_admin(&anyone, &anyone),
         Err(Ok(Error::NotAdmin))
@@ -64,14 +75,14 @@ fn propose_rejected_before_init() {
 fn accept_rejected_for_wrong_account() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &id);
     let admin = Address::generate(&env);
+    let id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &id);
     let pending = Address::generate(&env);
     let stranger = Address::generate(&env);
 
-    client.init(&admin);
     client.propose_admin(&admin, &pending);
+    execute_latest(&env, &client, &admin);
 
     // A signed call from anyone but the pending admin is refused...
     assert_eq!(client.try_accept_admin(&stranger), Err(Ok(Error::NotAdmin)));
@@ -86,11 +97,9 @@ fn accept_rejected_for_wrong_account() {
 fn accept_rejected_with_nothing_pending() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &id);
     let admin = Address::generate(&env);
-
-    client.init(&admin);
+    let id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &id);
 
     // Even the live admin cannot accept when no successor was proposed.
     assert_eq!(
@@ -104,7 +113,7 @@ fn accept_rejected_with_nothing_pending() {
 fn accept_rejected_before_init() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
+    let id = env.register(Kitewell, (Address::generate(&env),));
     let client = KitewellClient::new(&env, &id);
     let anyone = Address::generate(&env);
 
@@ -118,13 +127,13 @@ fn accept_rejected_before_init() {
 fn old_admin_loses_rights_after_transfer() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &id);
     let admin = Address::generate(&env);
+    let id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &id);
     let new_admin = Address::generate(&env);
 
-    client.init(&admin);
     client.propose_admin(&admin, &new_admin);
+    execute_latest(&env, &client, &admin);
     client.accept_admin(&new_admin);
 
     // The previous admin no longer passes the stored-address check.
@@ -139,29 +148,32 @@ fn old_admin_loses_rights_after_transfer() {
 fn re_proposing_overwrites_pending() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &id);
     let admin = Address::generate(&env);
+    let id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &id);
     let first = Address::generate(&env);
     let second = Address::generate(&env);
 
-    client.init(&admin);
     client.propose_admin(&admin, &first);
+    execute_latest(&env, &client, &admin);
     client.propose_admin(&admin, &second);
+    execute_latest(&env, &client, &admin);
 
-    // The second proposal replaces the first, which can no longer accept.
+    // The second executed proposal replaces the first, which can no longer accept.
     assert_eq!(client.try_accept_admin(&first), Err(Ok(Error::NotAdmin)));
     assert!(client.try_accept_admin(&second).is_ok());
     assert_eq!(client.get_admin(), Some(second.clone()));
 }
 
 #[test]
-fn get_admin_is_none_before_init() {
+fn constructor_sets_admin() {
     let env = Env::default();
-    let id = env.register(Kitewell, ());
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let id = env.register(Kitewell, (admin.clone(),));
     let client = KitewellClient::new(&env, &id);
 
-    assert_eq!(client.get_admin(), None);
+    assert_eq!(client.get_admin(), Some(admin));
 }
 
 #[test]

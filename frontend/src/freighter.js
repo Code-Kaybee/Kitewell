@@ -1,12 +1,9 @@
+import { checkComposedOperations } from "./composePreflight";
 import {
-  isConnected,
-  setAllowed,
-  getAddress,
-  getNetworkDetails,
-  getNetwork,
-  signTransaction,
-  signAuthEntry,
-} from "@stellar/freighter-api";
+  assertWalletNetwork,
+  getWalletAdapter,
+  signTransactionWithWallet,
+} from "./walletAdapter";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { Buffer } from "buffer";
 import { findNetworkByPassphrase, getActiveNetwork } from "./network";
@@ -15,10 +12,10 @@ import {
   captureNetworkContext,
   getHorizonServerFor,
   getRpcServerFor,
-  verifyEnvelopePassphrase,
 } from "./networkContext";
 import {
   decodeBuilderName,
+  decodeRemoval,
   describeBuilderLookup,
   normalizeBuilderAddress,
 } from "./builderLookup";
@@ -42,23 +39,44 @@ import {
   parseSimulationFees,
 } from "./simulationFees";
 import { pageBuilderAddresses } from "./builderDirectory";
-import { getFeePerOperation } from "./feeSetting";
-import { createKitewellClient } from "./kitewellClient";
+import { createKitewellClient, describeContractError } from "./kitewellClient";
+import { normalizePendingAction } from "./pendingActionRow";
+import { requestSponsoredFeeBump, fetchRegistryViaApi } from "./api";
+import {
+  buildClassicFeeBump,
+  buildClassicTransaction,
+  loadClassicAccount,
+  rebuildClassicTransaction,
+  submitClassicTransaction,
+} from "./classicPipeline";
 import {
   buildSacTransferTx,
-  decodeSacFailure,
   deriveAssetContractId,
 } from "./assetContract";
-import { fetchRegistryViaApi } from "./api";
+import { rememberSignedSubmission } from "./inflightStore";
+
+/** Record a signed envelope with the captured Lab network. */
+function rememberSubmission(signedTx, meta = {}) {
+  const ctx = contextFor();
+  rememberSignedSubmission(signedTx, {
+    ...meta,
+    networkPassphrase: meta.networkPassphrase || ctx.passphrase,
+    networkId: meta.networkId || ctx.id,
+  });
+}
+import { abandonIfBuilt } from "./sequenceCoordinator";
 import {
   formatStroops,
   minimumBalanceInStroops,
   remainsAboveMinimum,
 } from "./accountReserve";
+import { horizonFailureError } from "./submitFailure";
 import {
-  freighterCancelledError,
-  horizonFailureError,
-} from "./submitFailure";
+  decodeSorobanFailure,
+  prepareSorobanTransaction,
+  sorobanConfirmError,
+  sorobanSimulateError,
+} from "./sorobanErrorDecode";
 
 export {
   FREIGHTER_CANCELLED_CODE,
@@ -95,11 +113,6 @@ function getServer(context) {
 
 function currentPassphrase(context) {
   return contextFor(context).passphrase;
-}
-
-/** Selected fee per operation; falls back to the SDK default (100 stroops). */
-function selectedFeePerOperation() {
-  return getFeePerOperation() ?? StellarSdk.BASE_FEE;
 }
 
 const MAX_MEMO_TEXT_BYTES = 28;
@@ -378,10 +391,40 @@ function contractIdFromResult(resultXdr) {
   }
 }
 
+/**
+ * Contract ids are derived from the deployer and salt, so a confirmed create
+ * whose result XDR cannot be read still yields the same id the network stored.
+ */
+export function contractIdFromDeployerAndSalt(
+  deployer,
+  salt,
+  networkPassphrase = currentPassphrase()
+) {
+  const networkId = StellarSdk.hash(Buffer.from(networkPassphrase));
+  const saltBytes = salt instanceof Uint8Array ? salt : Uint8Array.from(salt);
+  const preimage = StellarSdk.xdr.HashIdPreimage.envelopeTypeContractId(
+    new StellarSdk.xdr.HashIdPreimageContractId({
+      networkId,
+      contractIdPreimage:
+        StellarSdk.xdr.ContractIdPreimage.contractIdPreimageFromAddress(
+          new StellarSdk.xdr.ContractIdPreimageFromAddress({
+            address: new StellarSdk.Address(deployer).toScAddress(),
+            salt: Buffer.from(saltBytes),
+          })
+        ),
+    })
+  );
+  return StellarSdk.StrKey.encodeContract(StellarSdk.hash(preimage.toXDR()));
+}
+
 /** Prepare, sign with Freighter, submit, and poll until the tx is applied. */
 async function prepareSignSubmit(transaction, publicKey, label) {
-  const prepared = await sorobanRpc.prepareTransaction(transaction);
+  const prepared = await prepareSorobanTransaction(
+    (tx) => sorobanRpc.prepareTransaction(tx),
+    transaction
+  );
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  rememberSubmission(signedTx, { label, sourceAccount: publicKey });
   const sendResult = await sorobanRpc.sendTransaction(signedTx);
 
   if (sendResult.status === "ERROR") {
@@ -397,7 +440,7 @@ async function prepareSignSubmit(transaction, publicKey, label) {
       return { hash: sendResult.hash, returnValue: status.returnValue ?? null, status };
     }
     if (status.status === "FAILED") {
-      throw new Error(`${label} failed on-chain. Tx hash: ${sendResult.hash}`);
+      throw sorobanConfirmError(label, sendResult.hash, status);
     }
     await sleep(POLL_INTERVAL_MS);
   }
@@ -407,24 +450,14 @@ async function prepareSignSubmit(transaction, publicKey, label) {
 }
 
 /**
- * Refuse to sign a contract invoke when Freighter is pointed at a different
- * network than the contract the backend reports. Previously this surfaced as
- * an opaque signing or submission failure after the wallet had already been
- * prompted.
+ * Refuse to sign a contract invoke when the wallet is pointed at a different
+ * network than the contract the backend reports. Uses the one wallet network
+ * guard (walletAdapter.js `assertWalletNetwork`).
  */
 async function assertFreighterNetwork(expectedPassphrase) {
-  const details = await getNetworkDetails();
-  if (details.error) {
-    throw new Error(
-      details.error.message || "Could not read the network from Freighter."
-    );
-  }
-  if (details.networkPassphrase !== expectedPassphrase) {
-    throw new Error(
-      `Freighter is on ${details.network}, but this contract is on a different network. ` +
-        "Switch Freighter to the Lab network and try again."
-    );
-  }
+  await assertWalletNetwork(expectedPassphrase, {
+    subject: `this contract is on ${findNetworkByPassphrase(expectedPassphrase)?.label ?? "a different network"}`,
+  });
 }
 
 /**
@@ -452,7 +485,10 @@ export async function readKitewellState(contractId, viewerAddress) {
     return { ...(await kitewellClient(contractId).readState(viewerAddress)), archived: false };
   } catch (error) {
     const message = error?.message || String(error ?? "");
-    if (/archived/i.test(message) && /restore/i.test(message)) {
+    if (
+      error?.decoded?.category === "archived" ||
+      (/archived/i.test(message) && /restore/i.test(message))
+    ) {
       return { labName: null, builderCount: 0, builder: null, paused: false, admin: null, archived: true };
     }
     throw error;
@@ -479,8 +515,8 @@ async function uploadKitewellWasm(publicKey, wasm) {
   return { wasmHash: StellarSdk.hash(wasm), hash: submitted.hash };
 }
 
-/** Create the contract instance from an uploaded Wasm hash. */
-async function createKitewellContract(publicKey, wasmHash, salt) {
+/** Create the contract instance from an uploaded Wasm hash and constructor admin. */
+async function createKitewellContract(publicKey, wasmHash, salt, admin) {
   const sourceAccount = await sorobanRpc.getAccount(publicKey);
   const transaction = new StellarSdk.TransactionBuilder(sourceAccount, {
     fee: StellarSdk.BASE_FEE,
@@ -491,6 +527,7 @@ async function createKitewellContract(publicKey, wasmHash, salt) {
         address: new StellarSdk.Address(publicKey),
         wasmHash,
         salt,
+        constructorArgs: [StellarSdk.nativeToScVal(admin, { type: "address" })],
       })
     )
     .setTimeout(60)
@@ -507,41 +544,57 @@ async function createKitewellContract(publicKey, wasmHash, salt) {
     );
   }
 
-  const contractId = contractIdFromResult(submitted.status.resultXdr);
-  if (!contractId) {
+  const fromResult = contractIdFromResult(submitted.status.resultXdr);
+  const contractId =
+    fromResult || contractIdFromDeployerAndSalt(publicKey, salt);
+  if (!StellarSdk.StrKey.isValidContract(contractId)) {
     throw new Error(
       `Contract create confirmed (${submitted.hash}) but returned no contract id.`
     );
   }
-  return { contractId, hash: submitted.hash };
+  return { contractId, hash: submitted.hash, ledger: submitted.status.ledger ?? null };
 }
 
 /**
  * Install the Kitewell Wasm: upload bytes, then create a contract instance from
- * the uploaded hash. Each phase is a Freighter-signed Soroban tx; the new
- * contract ID comes from the create tx result. No `init` is called here.
+ * the uploaded hash. The constructor argument is the admin, so creation either
+ * stores that admin or fails as a whole. Each phase is a Freighter-signed
+ * Soroban tx; the new contract ID comes from the create tx result, or from
+ * deployer+salt when that result cannot be read.
  *
- * @returns {{ contractId: string, hash: string, uploadHash: string, confirmed: true }}
+ * @returns {{ contractId: string, hash: string, ledger: number|null, uploadHash: string, confirmed: true }}
  */
 export async function installKitewellContract(publicKey, wasmBytes, options = {}) {
   assertPublicKey(publicKey);
   const wasm = normalizeWasmBytes(wasmBytes);
   const salt = options.salt ?? newSalt();
+  const admin = options.admin ?? publicKey;
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(admin)) {
+    throw new Error("Admin must be a valid Stellar public key.");
+  }
 
   const upload = await uploadKitewellWasm(publicKey, wasm);
-  const created = await createKitewellContract(publicKey, upload.wasmHash, salt);
+  const created = await createKitewellContract(
+    publicKey,
+    upload.wasmHash,
+    salt,
+    admin
+  );
 
   return {
     contractId: created.contractId,
     hash: created.hash,
+    ledger: created.ledger,
     uploadHash: upload.hash,
     confirmed: true,
+    salt,
+    admin,
   };
 }
 
 /**
- * One-time `init(admin)` invoke for a freshly installed registry. The connected
- * account is the admin; the contract itself rejects a second init.
+ * Legacy `init(admin)` invoke for a contract deployed before the constructor.
+ * New Lab deployments never call this: the constructor stores the admin.
  */
 export async function initializeKitewellContract(publicKey, contractId) {
   assertPublicKey(publicKey);
@@ -564,50 +617,61 @@ export async function initializeKitewellContract(publicKey, contractId) {
   return { hash: submitted.hash, confirmed: Boolean(submitted.status) };
 }
 
-/** Install and initialize the registry in one Freighter-signed flow. */
+/**
+ * Upload Wasm and create the registry in two Freighter-signed transactions.
+ * The create operation carries the constructor admin; there is no separate
+ * init step, so a contract id never exists without an admin.
+ */
 export async function deployKitewellContract(publicKey, wasmBytes, options = {}) {
-  const {
-    install = installKitewellContract,
-    init = initializeKitewellContract,
-  } = options;
+  const { install = installKitewellContract } = options;
 
   // Validate before submitting anything so a bad file/key cannot half-deploy.
   assertPublicKey(publicKey);
   normalizeWasmBytes(wasmBytes);
 
+  const admin = options.admin ?? publicKey;
   const installed = await install(publicKey, wasmBytes, {
     salt: options.salt,
+    admin,
   });
   if (!StellarSdk.StrKey.isValidContract(installed?.contractId)) {
-    throw new Error("Install did not return a valid contract id; init was not called.");
-  }
-
-  let initialized;
-  try {
-    initialized = await init(publicKey, installed.contractId);
-  } catch (error) {
-    // The install already succeeded, so surface its id for diagnostics without
-    // treating it as a usable deployment.
-    if (error instanceof Error) error.contractId = installed.contractId;
-    throw error;
+    throw new Error("Install did not return a valid contract id.");
   }
 
   return {
     contractId: installed.contractId,
     installHash: installed.hash,
-    initHash: initialized?.hash ?? null,
-    confirmed: Boolean(installed.confirmed && initialized?.confirmed),
+    installLedger: installed.ledger ?? null,
+    uploadHash: installed.uploadHash ?? null,
+    confirmed: Boolean(installed.confirmed),
+    admin,
   };
 }
 
+const KITEWELL_ROLES = ["Admin", "Pauser", "Moderator"];
+
+function roleToScVal(role) {
+  return StellarSdk.xdr.ScVal.scvVec([
+    StellarSdk.xdr.ScVal.scvSymbol(String(role)),
+  ]);
+}
+
+function isValidRoleAddress(address) {
+  return (
+    StellarSdk.StrKey.isValidEd25519PublicKey(address) ||
+    StellarSdk.StrKey.isValidContract(address)
+  );
+}
+
 /**
- * Read admin addresses from the Kitewell contract.
- * Calls get_admin() and get_pending_admin() via Soroban RPC.
+ * Read admin addresses and, when a viewer is given, that wallet's roles.
+ * Calls get_admin(), get_pending_admin(), and has_role() via Soroban RPC.
  *
  * @param {string} contractId - The contract's C… address
- * @returns {Promise<{ admin: string|null, pendingAdmin: string|null }>}
+ * @param {string|null} [viewerAddress] - Connected wallet whose roles to read
+ * @returns {Promise<{ admin: string|null, pendingAdmin: string|null, roles: string[] }>}
  */
-export async function readAdminState(contractId) {
+export async function readAdminState(contractId, viewerAddress = null) {
   if (!StellarSdk.StrKey.isValidContract(contractId)) {
     throw new Error(
       "Contract ID must be a valid Soroban contract strkey (C…)."
@@ -617,11 +681,11 @@ export async function readAdminState(contractId) {
   const contract = new StellarSdk.Contract(contractId);
   const source = new StellarSdk.Account(ZERO_ADDRESS, "0");
 
-  const simulate = async (method) => {
-    const tx = buildContractTx(contract, method, [], source, 30);
+  const simulate = async (method, args = []) => {
+    const tx = buildContractTx(contract, method, args, source, 30);
     const sim = await sorobanRpc.simulateTransaction(tx);
     if (sim.error) {
-      throw new Error(`${method}() simulation failed: ${sim.error}`);
+      throw sorobanSimulateError(sim, { contractId, functionName: method });
     }
     return sim.result?.retval ?? null;
   };
@@ -638,7 +702,50 @@ export async function readAdminState(contractId) {
     // (it's new in PR #553 and may not be deployed yet)
   }
 
-  return { admin, pendingAdmin };
+  const roles = [];
+  if (viewerAddress && isValidRoleAddress(viewerAddress)) {
+    try {
+      for (const role of KITEWELL_ROLES) {
+        const held = await simulate("has_role", [
+          StellarSdk.nativeToScVal(viewerAddress, { type: "address" }),
+          roleToScVal(role),
+        ]);
+        if (held && StellarSdk.scValToNative(held)) {
+          roles.push(role);
+        }
+      }
+    } catch {
+      // Pre-roles contracts only expose the ADMIN key.
+      if (admin && viewerAddress === admin) {
+        roles.push("Admin");
+      }
+    }
+  }
+
+  let pendingActions;
+  try {
+    const queued = await simulate("pending_actions", [
+      StellarSdk.nativeToScVal(0, { type: "u32" }),
+      StellarSdk.nativeToScVal(50, { type: "u32" }),
+    ]);
+    const native = queued ? StellarSdk.scValToNative(queued) : [];
+    pendingActions = (Array.isArray(native) ? native : [])
+      .map(normalizePendingAction)
+      .filter(Boolean);
+  } catch {
+    pendingActions = [];
+  }
+
+  let ledgerSeq;
+  try {
+    const latest = await sorobanRpc.getLatestLedger();
+    const sequence = Number(latest?.sequence ?? latest?.sequenceNumber ?? NaN);
+    ledgerSeq = Number.isFinite(sequence) ? sequence : null;
+  } catch {
+    ledgerSeq = null;
+  }
+
+  return { admin, pendingAdmin, roles, pendingActions, ledgerSeq };
 }
 
 /** Default page size for the Lab's registered-builder list. */
@@ -681,7 +788,7 @@ export async function listKitewellBuilders(
     const tx = buildContractTx(contract, method, args, source, 30);
     const sim = await sorobanRpc.simulateTransaction(tx);
     if (sim.error) {
-      throw new Error(`${method}() simulation failed: ${sim.error}`);
+      throw sorobanSimulateError(sim, { contractId, functionName: method });
     }
     return sim.result?.retval ?? null;
   };
@@ -734,21 +841,43 @@ export async function readKitewellBuilder(contractId, address) {
 
   const contract = new StellarSdk.Contract(contractId);
   const source = new StellarSdk.Account(ZERO_ADDRESS, "0");
+  const addressArg = StellarSdk.nativeToScVal(normalized, { type: "address" });
   const transaction = buildContractTx(
     contract,
     "get_builder",
-    [StellarSdk.nativeToScVal(normalized, { type: "address" })],
+    [addressArg],
     source,
     30
   );
   const simulation = await sorobanRpc.simulateTransaction(transaction);
   if (simulation.error) {
-    throw new Error(`get_builder() simulation failed: ${simulation.error}`);
+    throw sorobanSimulateError(simulation, {
+      contractId,
+      functionName: "get_builder",
+    });
+  }
+
+  let removal = null;
+  try {
+    const removalTx = buildContractTx(
+      contract,
+      "removal_of",
+      [addressArg],
+      source,
+      30
+    );
+    const removalSim = await sorobanRpc.simulateTransaction(removalTx);
+    if (!removalSim.error) {
+      removal = decodeRemoval(removalSim.result?.retval ?? null);
+    }
+  } catch {
+    // Pre-moderation contracts do not expose removal_of.
   }
 
   return describeBuilderLookup(
     normalized,
-    decodeBuilderName(simulation.result?.retval ?? null)
+    decodeBuilderName(simulation.result?.retval ?? null),
+    removal
   );
 }
 
@@ -791,8 +920,12 @@ export async function proposeAdminWithFreighter(
     sourceAccount
   );
 
-  const prepared = await sorobanRpc.prepareTransaction(transaction);
+  const prepared = await prepareSorobanTransaction(
+    (tx) => sorobanRpc.prepareTransaction(tx),
+    transaction
+  );
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  rememberSubmission(signedTx, { label: "proposeAdmin", sourceAccount: publicKey });
   const sendResult = await sorobanRpc.sendTransaction(signedTx);
 
   if (sendResult.status === "ERROR") {
@@ -807,9 +940,7 @@ export async function proposeAdminWithFreighter(
       return { hash: sendResult.hash, confirmed: true };
     }
     if (status.status === "FAILED") {
-      throw new Error(
-        `Propose admin failed on-chain. Tx hash: ${sendResult.hash}`
-      );
+      throw sorobanConfirmError("Propose admin", sendResult.hash, status);
     }
     await sleep(POLL_INTERVAL_MS);
   }
@@ -861,10 +992,22 @@ export async function simulateRegisterBuilder(publicKey, contractId, name) {
   const hasReturnValue =
     simulation?.result &&
     Object.prototype.hasOwnProperty.call(simulation.result, "retval");
+  const rawError =
+    fees.error || (hasReturnValue ? null : "Simulation returned no result.");
+  const decoded = rawError
+    ? decodeSorobanFailure({
+        ...simulation,
+        error: rawError,
+        phase: "simulate",
+        contractId,
+        functionName: "register",
+      })
+    : null;
   return {
     ...fees,
-    error:
-      fees.error || (hasReturnValue ? null : "Simulation returned no result."),
+    error: decoded ? decoded.message : null,
+    decoded,
+    diagnostics: decoded?.diagnostics || [],
     returnValue:
       fees.error || !hasReturnValue
         ? null
@@ -903,8 +1046,12 @@ export async function acceptAdminWithFreighter(publicKey, contractId) {
     sourceAccount
   );
 
-  const prepared = await sorobanRpc.prepareTransaction(transaction);
+  const prepared = await prepareSorobanTransaction(
+    (tx) => sorobanRpc.prepareTransaction(tx),
+    transaction
+  );
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  rememberSubmission(signedTx, { label: "acceptAdmin", sourceAccount: publicKey });
   const sendResult = await sorobanRpc.sendTransaction(signedTx);
 
   if (sendResult.status === "ERROR") {
@@ -919,9 +1066,7 @@ export async function acceptAdminWithFreighter(publicKey, contractId) {
       return { hash: sendResult.hash, confirmed: true };
     }
     if (status.status === "FAILED") {
-      throw new Error(
-        `Accept admin failed on-chain. Tx hash: ${sendResult.hash}`
-      );
+      throw sorobanConfirmError("Accept admin", sendResult.hash, status);
     }
     await sleep(POLL_INTERVAL_MS);
   }
@@ -963,8 +1108,12 @@ export async function renameBuilderWithFreighter(
     sourceAccount
   );
 
-  const prepared = await sorobanRpc.prepareTransaction(transaction);
+  const prepared = await prepareSorobanTransaction(
+    (tx) => sorobanRpc.prepareTransaction(tx),
+    transaction
+  );
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  rememberSubmission(signedTx, { label: "rename", sourceAccount: publicKey });
   const sendResult = await sorobanRpc.sendTransaction(signedTx);
 
   if (sendResult.status === "ERROR") {
@@ -982,9 +1131,7 @@ export async function renameBuilderWithFreighter(
       };
     }
     if (status.status === "FAILED") {
-      throw new Error(
-        `Contract invoke failed on-chain. Tx hash: ${sendResult.hash}`
-      );
+      throw sorobanConfirmError("Contract invoke", sendResult.hash, status);
     }
     await sleep(POLL_INTERVAL_MS);
   }
@@ -1030,8 +1177,12 @@ export async function restoreContractWithFreighter(publicKey, contractId) {
     .setTimeout(180)
     .build();
 
-  const prepared = await sorobanRpc.prepareTransaction(transaction);
+  const prepared = await prepareSorobanTransaction(
+    (tx) => sorobanRpc.prepareTransaction(tx),
+    transaction
+  );
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  rememberSubmission(signedTx, { label: "restore", sourceAccount: publicKey });
   const sendResult = await sorobanRpc.sendTransaction(signedTx);
 
   if (sendResult.status === "ERROR") {
@@ -1049,9 +1200,7 @@ export async function restoreContractWithFreighter(publicKey, contractId) {
       };
     }
     if (status.status === "FAILED") {
-      throw new Error(
-        `Restore operation failed on-chain. Tx hash: ${sendResult.hash}`
-      );
+      throw sorobanConfirmError("Restore operation", sendResult.hash, status);
     }
     await sleep(POLL_INTERVAL_MS);
   }
@@ -1060,9 +1209,9 @@ export async function restoreContractWithFreighter(publicKey, contractId) {
 }
 
 /**
- * Pause or unpause registration. Only the contract admin's signature is
- * accepted; anyone else gets the contract's NotAdmin error in plain language
- * and the flag is left untouched.
+ * Pause or unpause registration. An admin or pauser signature is accepted;
+ * anyone else gets the contract's NotAdmin error in plain language and the
+ * flag is left untouched.
  */
 export async function setPausedWithFreighter(
   publicKey,
@@ -1081,6 +1230,186 @@ export async function setPausedWithFreighter(
     Boolean(paused),
     freighterSigner(publicKey)
   );
+}
+
+async function invokeRoleChange(publicKey, contractId, method, address, role) {
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+    throw new Error("Connect a valid Freighter address first.");
+  }
+  if (!StellarSdk.StrKey.isValidContract(contractId)) {
+    throw new Error(
+      "Contract ID must be a valid Soroban contract strkey (C…)."
+    );
+  }
+  if (!isValidRoleAddress(address)) {
+    throw new Error("Role address must be a valid account or contract address.");
+  }
+  if (!KITEWELL_ROLES.includes(role)) {
+    throw new Error("Role must be Admin, Pauser, or Moderator.");
+  }
+
+  const contract = new StellarSdk.Contract(contractId);
+  const sourceAccount = await sorobanRpc.getAccount(publicKey);
+  const transaction = buildContractTx(
+    contract,
+    method,
+    [
+      StellarSdk.nativeToScVal(publicKey, { type: "address" }),
+      StellarSdk.nativeToScVal(address, { type: "address" }),
+      roleToScVal(role),
+    ],
+    sourceAccount
+  );
+
+  const prepared = await sorobanRpc.prepareTransaction(transaction);
+  const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  const sendResult = await sorobanRpc.sendTransaction(signedTx);
+
+  if (sendResult.status === "ERROR") {
+    throw new Error(
+      `Role change rejected by the network. Tx hash: ${sendResult.hash}`
+    );
+  }
+
+  for (let attempt = 0; attempt < POLL_ATTEMPTS; attempt += 1) {
+    const status = await sorobanRpc.getTransaction(sendResult.hash);
+    if (status.status === "SUCCESS") {
+      return { hash: sendResult.hash, confirmed: true };
+    }
+    if (status.status === "FAILED") {
+      throw new Error(
+        `Role change failed on-chain. Tx hash: ${sendResult.hash}`
+      );
+    }
+    await sleep(POLL_INTERVAL_MS);
+  }
+
+  return { hash: sendResult.hash, confirmed: false };
+}
+
+/** Grant a role. Admin only. */
+export async function grantRoleWithFreighter(
+  publicKey,
+  contractId,
+  address,
+  role
+) {
+  return invokeRoleChange(publicKey, contractId, "grant_role", address, role);
+}
+
+/** Revoke a role. Admin only. */
+export async function revokeRoleWithFreighter(
+  publicKey,
+  contractId,
+  address,
+  role
+) {
+  return invokeRoleChange(publicKey, contractId, "revoke_role", address, role);
+}
+
+async function invokeQueuedAction(publicKey, contractId, method, id) {
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+    throw new Error("Connect a valid Freighter address first.");
+  }
+  if (!StellarSdk.StrKey.isValidContract(contractId)) {
+    throw new Error(
+      "Contract ID must be a valid Soroban contract strkey (C…)."
+    );
+  }
+
+  return kitewellClient(contractId)[method](
+    publicKey,
+    id,
+    freighterSigner(publicKey)
+  );
+}
+
+/** Execute a queued privileged action once its delay has elapsed. */
+export async function executeActionWithFreighter(publicKey, contractId, id) {
+  return invokeQueuedAction(publicKey, contractId, "execute", id);
+}
+
+/** Cancel a queued privileged action. Admin only. */
+export async function cancelActionWithFreighter(publicKey, contractId, id) {
+  return invokeQueuedAction(publicKey, contractId, "cancel", id);
+}
+
+async function invokeModeration(publicKey, contractId, method, address, extraArgs = []) {
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+    throw new Error("Connect a valid Freighter address first.");
+  }
+  if (!StellarSdk.StrKey.isValidContract(contractId)) {
+    throw new Error(
+      "Contract ID must be a valid Soroban contract strkey (C…)."
+    );
+  }
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(address)) {
+    throw new Error("Builder address must be a valid Stellar public key (G…).");
+  }
+
+  const contract = new StellarSdk.Contract(contractId);
+  const sourceAccount = await sorobanRpc.getAccount(publicKey);
+  const transaction = buildContractTx(
+    contract,
+    method,
+    [
+      StellarSdk.nativeToScVal(publicKey, { type: "address" }),
+      StellarSdk.nativeToScVal(address, { type: "address" }),
+      ...extraArgs,
+    ],
+    sourceAccount
+  );
+
+  let prepared;
+  try {
+    prepared = await sorobanRpc.prepareTransaction(transaction);
+  } catch (err) {
+    throw new Error(describeContractError(err), { cause: err });
+  }
+  const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  const sendResult = await sorobanRpc.sendTransaction(signedTx);
+
+  if (sendResult.status === "ERROR") {
+    throw new Error(
+      `Moderation rejected by the network. Tx hash: ${sendResult.hash}`
+    );
+  }
+
+  for (let attempt = 0; attempt < POLL_ATTEMPTS; attempt += 1) {
+    const status = await sorobanRpc.getTransaction(sendResult.hash);
+    if (status.status === "SUCCESS") {
+      return { hash: sendResult.hash, confirmed: true };
+    }
+    if (status.status === "FAILED") {
+      throw new Error(
+        `Moderation failed on-chain. Tx hash: ${sendResult.hash}`
+      );
+    }
+    await sleep(POLL_INTERVAL_MS);
+  }
+
+  return { hash: sendResult.hash, confirmed: false };
+}
+
+/** Remove or block a builder. Moderator only. */
+export async function moderateRemoveWithFreighter(
+  publicKey,
+  contractId,
+  address,
+  reason
+) {
+  const code = Number(reason);
+  if (!Number.isInteger(code) || code < 1) {
+    throw new Error("Removal reason must be a positive code.");
+  }
+  return invokeModeration(publicKey, contractId, "moderate_remove", address, [
+    StellarSdk.nativeToScVal(code, { type: "u32" }),
+  ]);
+}
+
+/** Lift a moderator block. Moderator or admin. */
+export async function liftBlockWithFreighter(publicKey, contractId, address) {
+  return invokeModeration(publicKey, contractId, "lift_block", address);
 }
 
 /** Remove the connected builder's own check-in with their signature. */
@@ -1109,6 +1438,28 @@ export async function registerBuilderWithFreighter(
     trimmed,
     freighterSigner(publicKey)
   );
+}
+
+/** The wallet signs the prepared inner transaction; the backend pays only its outer fee. */
+export async function registerBuilderWithSponsor(publicKey, contractId, name, expectedPassphrase = currentPassphrase()) {
+  const trimmed = (name || "").trim();
+  if (!trimmed || [...trimmed].length > 64) throw new Error("Enter a builder name of 64 characters or fewer.");
+  assertPublicKey(publicKey);
+  if (!StellarSdk.StrKey.isValidContract(contractId)) throw new Error("Contract ID must be a valid Soroban contract strkey (C…).");
+  await assertFreighterNetwork(expectedPassphrase);
+  const account = await sorobanRpc.getAccount(publicKey);
+  const now = Math.floor(Date.now() / 1000);
+  const tx = new StellarSdk.TransactionBuilder(account, {
+    fee: StellarSdk.BASE_FEE, networkPassphrase: currentPassphrase(),
+  }).addOperation(new StellarSdk.Contract(contractId).call(
+    "register",
+    StellarSdk.nativeToScVal(publicKey, { type: "address" }),
+    StellarSdk.nativeToScVal(trimmed, { type: "string" }),
+  )).setTimebounds(now, now + 60).build();
+  const prepared = await sorobanRpc.prepareTransaction(tx);
+  const signed = await signWithFreighter(prepared.toXDR(), publicKey);
+  const result = await sponsorSignedInner(publicKey, signed.toXDR());
+  return { hash: result.hash, returnValue: null, confirmed: false };
 }
 
 export async function unregisterBuilderWithFreighter(
@@ -1179,131 +1530,150 @@ export function isTxBadSeqFailure(error) {
 }
 
 export async function checkFreighterInstalled() {
-  const result = await isConnected();
-  return result.isConnected;
+  return getWalletAdapter().isAvailable();
 }
 
+/** Ask the wallet for access and return its current address. */
 export async function connectFreighterWallet() {
-  const installed = await isConnected();
-  if (!installed.isConnected) {
-    throw new Error(
-      "Freighter is not installed. Get it from freighter.app, set Testnet, then refresh."
-    );
-  }
-
-  const permission = await setAllowed();
-  if (!permission.isAllowed) {
-    throw new Error("Connection denied. Allow Kitewell in Freighter to continue.");
-  }
-
-  const addressResult = await getAddress();
-  if (addressResult.error || !addressResult.address) {
-    throw new Error(
-      addressResult.error?.message || "Could not read the address from Freighter."
-    );
-  }
-
-  return addressResult.address;
+  return getWalletAdapter().connect();
 }
 
 /**
- * Block signing when Freighter's network does not match the lab selection.
+ * Block signing when the wallet's network does not match the lab selection.
  * Checked on every sign attempt so switching either side clears the block
  * without a reload.
  */
 export async function assertFreighterNetworkMatches() {
-  const lab = getActiveNetwork();
-  const freighter = await getNetwork();
-
-  if (freighter?.error) {
-    throw new Error(
-      freighter.error.message || "Could not read the network from Freighter."
-    );
-  }
-
-  const freighterPassphrase = freighter?.networkPassphrase;
-  if (!freighterPassphrase || freighterPassphrase === lab.passphrase) {
-    return;
-  }
-
-  const freighterLabel =
-    findNetworkByPassphrase(freighterPassphrase)?.label ||
-    freighter.network ||
-    "unknown";
-
-  throw new Error(
-    `Freighter is on ${freighterLabel} but the lab is on ${lab.label}. Switch either side to match before signing.`
-  );
+  await assertWalletNetwork(currentPassphrase());
 }
 
 /**
- * Sign a SEP-10 web-auth challenge in Freighter and return the signed XDR.
+ * Sign a SEP-10 web-auth challenge with the wallet and return the signed XDR.
  *
  * This is the `sign(unsignedXdr)` callback `sep10WebAuth.js` asks for, so the
- * module never touches the extension and the key never leaves it either. The
- * challenge is an auth entry rather than a transaction to submit, which is why
- * it goes through `signAuthEntry` instead of {@link signWithFreighter}. It
- * clears the same network guard first, so a challenge is never signed on a
- * network the anchor did not issue it on.
+ * module never touches the extension and the key never leaves it either. A
+ * challenge is a transaction envelope, so it is signed as one (and the result
+ * verified as signed by `publicKey`), after the same network guard, so a
+ * challenge is never signed on a network the anchor did not issue it on.
  */
 export async function signChallengeWithFreighter(unsignedXdr, publicKey) {
-  await assertFreighterNetworkMatches();
-
-  const signResult = await signAuthEntry(unsignedXdr, {
-    networkPassphrase: currentPassphrase(),
+  const signed = await signTransactionWithWallet(unsignedXdr, {
     address: publicKey,
+    networkPassphrase: currentPassphrase(),
   });
-
-  if (signResult.error || !signResult.signedAuthEntry) {
-    throw new Error(
-      signResult.error?.message || "Challenge signing was rejected in Freighter."
-    );
-  }
-
-  return signResult.signedAuthEntry;
+  return signed.toXDR();
 }
 
-/** Ask Freighter to sign raw XDR and return the parsed signed transaction. */
+/**
+ * Ask the wallet to sign raw XDR and return the parsed signed transaction,
+ * verified as the same transaction signed by `publicKey`. A rejected prompt
+ * keeps the cancelled code so the failed-submit list records "cancelled".
+ */
 async function signWithFreighter(unsignedXdr, publicKey) {
-  await assertFreighterNetworkMatches();
-
+  // Pin the flow to one network: refuse if the Lab network changes mid-prompt.
   const context = contextFor();
   assertNetworkContext(context);
-  const passphrase = context.passphrase;
-  const signResult = await signTransaction(unsignedXdr, {
-    networkPassphrase: passphrase,
+  const signed = await signTransactionWithWallet(unsignedXdr, {
     address: publicKey,
+    networkPassphrase: context.passphrase,
   });
-
-  if (signResult.error || !signResult.signedTxXdr) {
-    // Tag as cancelled so the failed-submit list does not treat this as Horizon.
-    throw freighterCancelledError(
-      signResult.error?.message || "Transaction signing was rejected in Freighter."
-    );
-  }
-
   assertNetworkContext(context);
-  return verifyEnvelopePassphrase(signResult.signedTxXdr, context);
+  return signed;
 }
 
-async function signAndSubmit(transaction, publicKey) {
-  const signedTx = await signWithFreighter(transaction.toXDR(), publicKey);
-  return submitSignedTransaction(signedTx);
+
+/**
+ * Sign and submit an unsigned classic transaction through the sequence
+ * coordinator. The wallet is asked only once earlier sequences for the
+ * account have settled, and a stale sequence is rebuilt once.
+ */
+async function signAndSubmit(transaction, publicKey, options = {}) {
+  const { bypassCoordinator = false, ...meta } = options;
+  return mapClassicFailure(() =>
+    submitClassicTransaction({
+      transaction,
+      accountId: publicKey,
+      networkId: contextFor().id,
+      bypassCoordinator,
+      sign: (xdr) => signWithFreighter(xdr, publicKey),
+      submit: (signed) => {
+        rememberSubmission(signed, { sourceAccount: publicKey, ...meta });
+        return getServer().submitTransaction(signed);
+      },
+      rebuild: bypassCoordinator
+        ? undefined
+        : async () => {
+            const sourceAccount = await loadClassicSource(publicKey);
+            return rebuildClassicTransaction(
+              transaction,
+              sourceAccount,
+              currentPassphrase()
+            );
+          },
+    })
+  );
 }
 
-async function submitSignedTransaction(signedTx) {
+
+async function loadClassicSource(publicKey) {
+  return loadClassicAccount(publicKey, (id) => getServer().loadAccount(id), {
+    networkId: contextFor().id,
+  });
+}
+
+async function withClassicSource(publicKey, worker) {
+  const sourceAccount = await loadClassicSource(publicKey);
   try {
-    return await getServer().submitTransaction(signedTx);
+    return await worker(sourceAccount);
+  } finally {
+    abandonIfBuilt(publicKey, sourceAccount.sequenceReservation, contextFor().id);
+  }
+}
+
+function buildClassic(sourceAccount, operations, options = {}) {
+  return buildClassicTransaction(sourceAccount, operations, {
+    networkPassphrase: currentPassphrase(),
+    ...options,
+  });
+}
+
+/** Map a Horizon rejection that the pipeline did not already map. */
+async function mapClassicFailure(run) {
+  try {
+    return await run();
   } catch (error) {
+    if (error?.transactionFailure) throw error;
     const transactionFailure = getTransactionFailure(error);
     if (!transactionFailure) throw error;
 
     const failureError = horizonFailureError(
-      "Transaction failed on the network."
+      "Transaction failed on the network.",
+      error
     );
     failureError.transactionFailure = transactionFailure;
+    failureError.response = error?.response;
     throw failureError;
   }
+}
+
+/**
+ * Submit an envelope that is already signed. It still waits its turn behind
+ * earlier sequences for the account unless `bypassCoordinator` is set.
+ */
+async function submitSignedTransaction(signedTx, meta = {}) {
+  const { bypassCoordinator = false, accountId, ...record } = meta;
+  return mapClassicFailure(() =>
+    submitClassicTransaction({
+      signed: signedTx,
+      accountId: accountId || record.sourceAccount,
+      networkId: contextFor().id,
+      bypassCoordinator,
+      submit: (signed) => {
+        rememberSubmission(signed, record);
+        return getServer().submitTransaction(signed);
+      },
+    })
+  );
 }
 
 export function buildClaimPredicate(mode, ledgerTime) {
@@ -1355,20 +1725,14 @@ export async function createClaimableBalanceWithFreighter({
   const predicate = buildClaimPredicate(predicateMode, ledgerTime);
   const claimants = [new StellarSdk.Claimant(claimant, predicate)];
 
-  const sourceAccount = await getServer().loadAccount(publicKey);
-  const transaction = new StellarSdk.TransactionBuilder(sourceAccount, {
-    fee: StellarSdk.BASE_FEE,
-    networkPassphrase: currentPassphrase(),
-  })
-    .addOperation(
+  const sourceAccount = await loadClassicSource(publicKey);
+  const transaction = buildClassic(sourceAccount, [
       StellarSdk.Operation.createClaimableBalance({
         asset: sdkAsset,
         amount: normalizedAmount,
         claimants,
       })
-    )
-    .setTimeout(180)
-    .build();
+    ], { timeout: 180 });
 
   return signAndSubmit(transaction, publicKey);
 }
@@ -1386,18 +1750,12 @@ export async function claimClaimableBalanceWithFreighter(publicKey, balanceId) {
       ? StellarSdk.StrKey.decodeClaimableBalance(balanceId).toString("hex")
       : balanceId;
 
-  const sourceAccount = await getServer().loadAccount(publicKey);
-  const transaction = new StellarSdk.TransactionBuilder(sourceAccount, {
-    fee: StellarSdk.BASE_FEE,
-    networkPassphrase: currentPassphrase(),
-  })
-    .addOperation(
+  const sourceAccount = await loadClassicSource(publicKey);
+  const transaction = buildClassic(sourceAccount, [
       StellarSdk.Operation.claimClaimableBalance({
         balanceId: normalizedId,
       })
-    )
-    .setTimeout(180)
-    .build();
+    ], { timeout: 180 });
 
   return signAndSubmit(transaction, publicKey);
 }
@@ -1420,18 +1778,12 @@ export async function clawbackClaimableBalanceWithFreighter(publicKey, balanceId
     throw new Error("Connect a valid Freighter address first.");
   }
   const normalizedId = normalizeClaimableBalanceId(balanceId);
-  const sourceAccount = await getServer().loadAccount(publicKey);
-  const transaction = new StellarSdk.TransactionBuilder(sourceAccount, {
-    fee: StellarSdk.BASE_FEE,
-    networkPassphrase: currentPassphrase(),
-  })
-    .addOperation(
+  const sourceAccount = await loadClassicSource(publicKey);
+  const transaction = buildClassic(sourceAccount, [
       StellarSdk.Operation.clawbackClaimableBalance({
         balanceId: normalizedId,
       })
-    )
-    .setTimeout(180)
-    .build();
+    ], { timeout: 180 });
   return signAndSubmit(transaction, publicKey);
 }
 
@@ -1497,6 +1849,37 @@ export function buildComposedOperation(entry = {}) {
     return StellarSdk.Operation.manageData({ name, value });
   }
 
+  const address = value => {
+    if (!StellarSdk.StrKey.isValidEd25519PublicKey(value)) {
+      throw new Error("Destination must be a valid Stellar public key (G…).");
+    }
+    return value;
+  };
+  if (entry.type === "createAccount") {
+    return StellarSdk.Operation.createAccount({
+      destination: address(entry.destination),
+      startingBalance: normalizeAmount(entry.amount, "Starting balance"),
+    });
+  }
+  if (entry.type === "accountMerge") {
+    return StellarSdk.Operation.accountMerge({ destination: address(entry.destination) });
+  }
+  if (entry.type === "manageSellOffer") {
+    const selling = resolvePaymentAsset(entry.asset);
+    const buying = resolvePaymentAsset(entry.buyingAsset);
+    if (selling.equals(buying)) throw new Error("Choose different selling and buying assets.");
+    return StellarSdk.Operation.manageSellOffer({
+      selling, buying, amount: normalizeAmount(entry.amount),
+      price: normalizeAmount(entry.price, "Price"), offerId: "0",
+    });
+  }
+  if (entry.type === "createClaimableBalance") {
+    return StellarSdk.Operation.createClaimableBalance({
+      asset: resolvePaymentAsset(entry.asset),
+      amount: normalizeAmount(entry.amount),
+      claimants: [new StellarSdk.Claimant(address(entry.destination), StellarSdk.Claimant.predicateUnconditional())],
+    });
+  }
   throw new Error(`Unsupported operation type: ${entry.type}`);
 }
 
@@ -1504,16 +1887,11 @@ export function buildComposedOperation(entry = {}) {
 export function buildComposedTransaction(sourceAccount, entries) {
   assertComposedEntries(entries);
 
-  const builder = new StellarSdk.TransactionBuilder(sourceAccount, {
-    fee: StellarSdk.BASE_FEE,
-    networkPassphrase: currentPassphrase(),
-  });
-
-  for (const entry of entries) {
-    builder.addOperation(buildComposedOperation(entry));
-  }
-
-  return builder.setTimeout(180).build();
+  return buildClassic(
+    sourceAccount,
+    entries.map((entry) => buildComposedOperation(entry)),
+    { timeout: 180 }
+  );
 }
 
 /**
@@ -1538,23 +1916,79 @@ export function getFailedOperationIndex(error) {
  * A failure response names the operation index Horizon rejected, so the panel
  * can point the user at the failing step rather than the whole transaction.
  */
-export async function submitComposedOperations(publicKey, entries) {
+export async function inspectComposedOperations(publicKey, entries) {
   assertComposedEntries(entries);
-  const sourceAccount = await getServer().loadAccount(publicKey);
-  const built = new StellarSdk.TransactionBuilder(sourceAccount, {
-    fee: StellarSdk.BASE_FEE,
-    networkPassphrase: currentPassphrase(),
+  const network = getActiveNetwork();
+  const server = getServer();
+  const raw = entries.map(buildComposedOperation);
+  const operations = raw.map((op, index) => {
+    const decoded = StellarSdk.Operation.fromXDRObject(op);
+    if (decoded.type !== "manageSellOffer") return decoded;
+    const price = raw[index].body().manageSellOfferOp().price();
+    return { ...decoded, priceRatio: { n: BigInt(price.n()), d: BigInt(price.d()) } };
   });
 
-  for (const entry of entries) {
-    built.addOperation(buildComposedOperation(entry));
+  const addresses = new Set([publicKey]);
+  for (const operation of operations) {
+    if (operation.source) addresses.add(operation.source);
+    if (operation.destination) addresses.add(operation.destination);
+    for (const asset of [operation.asset, operation.line, operation.selling, operation.buying]) {
+      if (asset?.issuer) addresses.add(asset.issuer);
+    }
   }
-  const tx = built.setTimeout(180).build();
 
-  const signedTx = await signWithFreighter(tx.toXDR(), publicKey);
+  const accounts = new Map();
+  const queue = [...addresses];
+  const baseReservePromise = getLatestBaseReserve();
+  await Promise.all([
+    baseReservePromise,
+    ...Array.from({ length: Math.min(6, queue.length) }, async () => {
+      while (queue.length) {
+        const id = queue.shift();
+        try {
+          accounts.set(id, await server.loadAccount(id));
+        } catch (error) {
+          if (error?.response?.status !== 404) throw error;
+          accounts.set(id, null);
+        }
+      }
+    }),
+  ]);
+  if (getActiveNetwork() !== network) throw new Error("The active network changed. Run preflight again.");
+
+  const baseReserve = await baseReservePromise;
+  const sourceAccount = accounts.get(publicKey);
+  // Build through the classic pipeline so the selected fee and ceiling apply.
+  const transaction = sourceAccount
+    ? buildClassicTransaction(sourceAccount, raw, {
+      networkPassphrase: network.passphrase,
+      timeout: 180,
+    })
+    : null;
+  const fee = transaction
+    ? BigInt(transaction.fee)
+    : BigInt(StellarSdk.BASE_FEE) * BigInt(raw.length);
+  const findings = checkComposedOperations({
+    operations, accounts, source: publicKey, baseReserve,
+    fee, nativeAsset: StellarSdk.Asset.native(),
+  });
+  if (!transaction) return { findings };
+  return { transaction, findings, network, server };
+}
+
+export async function submitComposedOperations(publicKey, entries, { onFindings, allowBlockers = false } = {}) {
+  const { transaction, findings, network, server } = await inspectComposedOperations(publicKey, entries);
+  onFindings?.(findings);
+  if (!transaction || (!allowBlockers && findings.some(item => item.severity === "blocker"))) {
+    throw new Error("Preflight found a blocker. Review the findings before signing.");
+  }
+  if (getActiveNetwork() !== network) throw new Error("The active network changed. Run preflight again.");
+  const signedTx = await signWithFreighter(transaction.toXDR(), publicKey);
+  if (getActiveNetwork() !== network) throw new Error("The active network changed. The transaction was not submitted.");
+  rememberSubmission(signedTx, { label: "compose", sourceAccount: publicKey });
 
   try {
-    const result = await getServer().submitTransaction(signedTx);
+    const result = await server.submitTransaction(signedTx);
     return result;
   } catch (error) {
     const idx = getFailedOperationIndex(error);
@@ -1635,8 +2069,7 @@ export async function createAccountWithFreighter(
     if (error?.response?.status !== 404) throw error;
   }
 
-  const sourceAccount = await getServer().loadAccount(publicKey);
-
+  return withClassicSource(publicKey, async (sourceAccount) => {
   // Check that the source retains enough lumens after the transfer and the
   // new subentry the createAccount operation adds.
   const baseReserveStroops = await getLatestBaseReserve();
@@ -1666,18 +2099,12 @@ export async function createAccountWithFreighter(
     );
   }
 
-  const transaction = new StellarSdk.TransactionBuilder(sourceAccount, {
-    fee: StellarSdk.BASE_FEE,
-    networkPassphrase: currentPassphrase(),
-  })
-    .addOperation(
+  const transaction = buildClassic(sourceAccount, [
       StellarSdk.Operation.createAccount({
         destination,
         startingBalance: formattedAmount,
       })
-    )
-    .setTimeout(180)
-    .build();
+    ], { timeout: 180 });
 
   try {
     return await signAndSubmit(transaction, publicKey);
@@ -1686,6 +2113,7 @@ export async function createAccountWithFreighter(
       cause: error,
     });
   }
+  });
 }
 
 /**
@@ -1732,16 +2160,8 @@ export async function buildUnsignedEnvelope(
   }
 
   // Load the account immediately before building so a stale sequence is refused.
-  const sourceAccount = await getServer().loadAccount(publicKey);
-  const txBuilder = new StellarSdk.TransactionBuilder(sourceAccount, {
-    fee: selectedFeePerOperation(),
-    networkPassphrase: currentPassphrase(),
-  });
-
-  operations.forEach((operation) => txBuilder.addOperation(operation));
-  if (memo) txBuilder.addMemo(memo);
-
-  return txBuilder.setTimeout(timeout).build().toXDR();
+  const sourceAccount = await loadClassicSource(publicKey);
+  return buildClassic(sourceAccount, operations, { memo, timeout }).toXDR();
 }
 
 /**
@@ -1792,7 +2212,7 @@ export async function submitEnvelopeWithFreighter(unsignedXdr, publicKey) {
   }
 
   const signedTx = await signWithFreighter(unsignedXdr, publicKey);
-  return submitSignedTransaction(signedTx);
+  return submitSignedTransaction(signedTx, { sourceAccount: publicKey });
 }
 
 /**
@@ -1847,30 +2267,22 @@ export async function sendPaymentWithFreighter(
   }
 
   const transactionMemo = createMemo(memoType, memo);
-  const sourceAccount = await getServer().loadAccount(publicKey);
-  const txBuilder = new StellarSdk.TransactionBuilder(sourceAccount, {
-    fee: selectedFeePerOperation(),
-    networkPassphrase: currentPassphrase(),
-  }).addOperation(
-    StellarSdk.Operation.payment({
-      destination: resolvedDestination,
-      asset: resolvePaymentAsset(asset),
-      amount: amount.toString(),
-    })
+  const sourceAccount = await loadClassicSource(publicKey);
+  const transaction = buildClassic(
+    sourceAccount,
+    [
+      StellarSdk.Operation.payment({
+        destination: resolvedDestination,
+        asset: resolvePaymentAsset(asset),
+        amount: amount.toString(),
+      }),
+    ],
+    {
+      memo: transactionMemo,
+      timeBounds:
+        minTime !== null || maxTime !== null ? { minTime, maxTime } : undefined,
+    }
   );
-
-  if (transactionMemo) {
-    txBuilder.addMemo(transactionMemo);
-  }
-
-  let transaction;
-  if (minTime !== null || maxTime !== null) {
-    const min = minTime !== null ? Number(minTime) : 0;
-    const max = maxTime !== null ? Number(maxTime) : 0;
-    transaction = txBuilder.setTimebounds(min, max).build();
-  } else {
-    transaction = txBuilder.setTimeout(180).build();
-  }
 
   return signAndSubmit(transaction, publicKey);
 }
@@ -1940,14 +2352,8 @@ export async function pathPaymentWithFreighter({
       });
 
   // Load the account immediately before building so a stale sequence is refused.
-  const sourceAccount = await getServer().loadAccount(publicKey);
-  const transaction = new StellarSdk.TransactionBuilder(sourceAccount, {
-    fee: selectedFeePerOperation(),
-    networkPassphrase: currentPassphrase(),
-  })
-    .addOperation(operation)
-    .setTimeout(180)
-    .build();
+  const sourceAccount = await loadClassicSource(publicKey);
+  const transaction = buildClassic(sourceAccount, [operation]);
 
   return signAndSubmit(transaction, publicKey);
 }
@@ -1987,14 +2393,8 @@ export async function changeOfferPriceWithFreighter(publicKey, offer, newPrice) 
     offerId: String(offer.id),
   });
 
-  const sourceAccount = await getServer().loadAccount(publicKey);
-  const transaction = new StellarSdk.TransactionBuilder(sourceAccount, {
-    fee: StellarSdk.BASE_FEE,
-    networkPassphrase: currentPassphrase(),
-  })
-    .addOperation(operation)
-    .setTimeout(180)
-    .build();
+  const sourceAccount = await loadClassicSource(publicKey);
+  const transaction = buildClassic(sourceAccount, [operation]);
 
   const result = await signAndSubmit(transaction, publicKey);
   return { ...result, oldPrice: currentOffer.price };
@@ -2047,8 +2447,12 @@ export async function sendSacTransferWithFreighter({
     asset,
     account.sequence
   );
-  const prepared = await sorobanRpc.prepareTransaction(transaction);
+  const prepared = await prepareSorobanTransaction(
+    (tx) => sorobanRpc.prepareTransaction(tx),
+    transaction
+  );
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  rememberSubmission(signedTx, { label: "sacTransfer", sourceAccount: publicKey });
   const result = await sorobanRpc.sendTransaction(signedTx);
   if (result.status === "ERROR") {
     throw new Error(`SAC transfer rejected by the network. Tx hash: ${result.hash}`);
@@ -2059,7 +2463,7 @@ export async function sendSacTransferWithFreighter({
       return { hash: result.hash, confirmed: true, network: ctx.id };
     }
     if (status.status === "FAILED") {
-      throw new Error(decodeSacFailure("Asset contract transfer failed on-chain."));
+      throw sorobanConfirmError("Asset contract transfer", result.hash, status);
     }
     await sleep(POLL_INTERVAL_MS);
   }
@@ -2115,14 +2519,27 @@ export async function feeBumpInnerEnvelopeWithFreighter(publicKey, innerXdr, fee
     throw new Error("Fee per operation must be greater than zero.");
   }
   const { transaction: inner } = inspectInnerEnvelope(innerXdr);
-  const feeBump = StellarSdk.TransactionBuilder.buildFeeBumpTransaction(
+  const feeBump = buildClassicFeeBump(
     publicKey,
     String(feePerOperation).trim(),
     inner,
     currentPassphrase()
   );
-  const signed = await signWithFreighter(feeBump.toXDR(), publicKey);
-  return getServer().submitTransaction(signed);
+  return signAndSubmit(feeBump, publicKey, {
+    label: "feeBump",
+    bypassCoordinator: inner.source !== publicKey,
+  });
+}
+
+export async function sponsorSignedInner(publicKey, innerXdr) {
+  assertPublicKey(publicKey);
+  const info = inspectInnerEnvelope(innerXdr);
+  if (info.source !== publicKey) throw new Error("Inner source must be the connected wallet.");
+  const network = getActiveNetwork().id;
+  return requestSponsoredFeeBump(publicKey, innerXdr, network, async (challengeXdr) => {
+    const signed = await signWithFreighter(challengeXdr, publicKey);
+    return signed.toXDR();
+  });
 }
 
 /**
@@ -2144,7 +2561,7 @@ export async function changeTrustWithFreighter(
 
   const asset = new StellarSdk.Asset(assetCode.toUpperCase(), assetIssuer);
   // Load the account immediately before building so a stale sequence is refused.
-  const sourceAccount = await getServer().loadAccount(publicKey);
+  return withClassicSource(publicKey, async (sourceAccount) => {
   if (limit !== "0") {
     const baseReserve = await getLatestBaseReserve();
     const subentryCount = Number(sourceAccount.subentry_count);
@@ -2181,20 +2598,15 @@ export async function changeTrustWithFreighter(
     }
   }
 
-  const transaction = new StellarSdk.TransactionBuilder(sourceAccount, {
-    fee: selectedFeePerOperation(),
-    networkPassphrase: currentPassphrase(),
-  })
-    .addOperation(
+  const transaction = buildClassic(sourceAccount, [
       StellarSdk.Operation.changeTrust({
         asset,
         limit: limit.toString(),
       })
-    )
-    .setTimeout(180)
-    .build();
+    ], { timeout: 180 });
 
   return signAndSubmit(transaction, publicKey);
+  });
 }
 
 /** Revoke this account's sponsorship of one of its sponsored trustlines. */
@@ -2215,19 +2627,13 @@ export async function revokeTrustlineSponsorshipWithFreighter(
   }
 
   const asset = new StellarSdk.Asset(assetCode.toUpperCase(), assetIssuer);
-  const sourceAccount = await getServer().loadAccount(publicKey);
-  const transaction = new StellarSdk.TransactionBuilder(sourceAccount, {
-    fee: StellarSdk.BASE_FEE,
-    networkPassphrase: currentPassphrase(),
-  })
-    .addOperation(
+  const sourceAccount = await loadClassicSource(publicKey);
+  const transaction = buildClassic(sourceAccount, [
       StellarSdk.Operation.revokeTrustlineSponsorship({
         account: trustlineAccount,
         asset,
       })
-    )
-    .setTimeout(180)
-    .build();
+    ], { timeout: 180 });
 
   return signAndSubmit(transaction, publicKey);
 }
@@ -2246,19 +2652,13 @@ export async function manageDataWithFreighter(publicKey, name, value = null) {
       : value instanceof Uint8Array
         ? Buffer.from(validateDataValue(value))
         : Buffer.from(validateDataValue(value), "utf8");
-  const sourceAccount = await getServer().loadAccount(publicKey);
-  const transaction = new StellarSdk.TransactionBuilder(sourceAccount, {
-    fee: StellarSdk.BASE_FEE,
-    networkPassphrase: currentPassphrase(),
-  })
-    .addOperation(
+  const sourceAccount = await loadClassicSource(publicKey);
+  const transaction = buildClassic(sourceAccount, [
       StellarSdk.Operation.manageData({
         name: normalizedName,
         value: normalizedValue,
       })
-    )
-    .setTimeout(180)
-    .build();
+    ], { timeout: 180 });
   return signAndSubmit(transaction, publicKey);
 }
 
@@ -2287,14 +2687,10 @@ export async function mergeAccountWithFreighter(
       `Account cannot be merged. Remove these blockers first: ${blockers.join("; ")}`
     );
   }
-  const sourceAccount = await getServer().loadAccount(publicKey);
-  const transaction = new StellarSdk.TransactionBuilder(sourceAccount, {
-    fee: StellarSdk.BASE_FEE,
-    networkPassphrase: currentPassphrase(),
-  })
-    .addOperation(StellarSdk.Operation.accountMerge({ destination }))
-    .setTimeout(180)
-    .build();
+  const sourceAccount = await loadClassicSource(publicKey);
+  const transaction = buildClassic(sourceAccount, [
+      StellarSdk.Operation.accountMerge({ destination })
+    ], { timeout: 180 });
   return signAndSubmit(transaction, publicKey);
 }
 
@@ -2313,14 +2709,10 @@ export async function setAccountOptionsWithFreighter(publicKey, options = {}) {
   }
 
   const body = buildSetOptionsBody(options);
-  const sourceAccount = await getServer().loadAccount(publicKey);
-  const transaction = new StellarSdk.TransactionBuilder(sourceAccount, {
-    fee: StellarSdk.BASE_FEE,
-    networkPassphrase: currentPassphrase(),
-  })
-    .addOperation(StellarSdk.Operation.setOptions(body))
-    .setTimeout(180)
-    .build();
+  const sourceAccount = await loadClassicSource(publicKey);
+  const transaction = buildClassic(sourceAccount, [
+      StellarSdk.Operation.setOptions(body)
+    ], { timeout: 180 });
 
   return signAndSubmit(transaction, publicKey);
 }
@@ -2361,20 +2753,14 @@ export async function clawbackWithFreighter(
     );
   }
 
-  const sourceAccount = await getServer().loadAccount(issuer);
-  const transaction = new StellarSdk.TransactionBuilder(sourceAccount, {
-    fee: StellarSdk.BASE_FEE,
-    networkPassphrase: currentPassphrase(),
-  })
-    .addOperation(
+  const sourceAccount = await loadClassicSource(issuer);
+  const transaction = buildClassic(sourceAccount, [
       StellarSdk.Operation.clawback({
         asset,
         amount: clawbackAmount,
         from: holder,
       })
-    )
-    .setTimeout(180)
-    .build();
+    ], { timeout: 180 });
 
   return signAndSubmit(transaction, issuer);
 }
@@ -2406,28 +2792,18 @@ export async function sponsorTrustlineWithFreighter({
   }
 
   const asset = new StellarSdk.Asset(code, assetIssuer);
-  const sourceAccount = await getServer().loadAccount(publicKey);
-  const transaction = new StellarSdk.TransactionBuilder(sourceAccount, {
-    fee: StellarSdk.BASE_FEE,
-    networkPassphrase: currentPassphrase(),
-  })
-    .addOperation(
+  const sourceAccount = await loadClassicSource(publicKey);
+  const transaction = buildClassic(sourceAccount, [
       StellarSdk.Operation.beginSponsoringFutureReserves({
         sponsoredId: sponsoredAccount,
-      })
-    )
-    .addOperation(
+      }),
       StellarSdk.Operation.changeTrust({
         asset,
         limit: limit.toString(),
         source: sponsoredAccount,
-      })
-    )
-    .addOperation(
+      }),
       StellarSdk.Operation.endSponsoringFutureReserves({ source: publicKey })
-    )
-    .setTimeout(180)
-    .build();
+    ], { timeout: 180 });
 
   const sponsorSigned = await signWithFreighter(
     transaction.toXDR(),
@@ -2447,7 +2823,11 @@ export async function sponsorTrustlineWithFreighter({
     );
   }
 
-  return getServer().submitTransaction(fullySigned);
+  return submitSignedTransaction(fullySigned, {
+    label: "sponsorAccount",
+    sourceAccount: sponsoredAccount,
+    accountId: publicKey,
+  });
 }
 
 /**
@@ -2476,20 +2856,14 @@ export async function allowTrustWithFreighter(
     throw new Error(`Asset code must be 1–${MAX_ASSET_CODE_LENGTH} characters.`);
   }
 
-  const sourceAccount = await getServer().loadAccount(publicKey);
-  const transaction = new StellarSdk.TransactionBuilder(sourceAccount, {
-    fee: StellarSdk.BASE_FEE,
-    networkPassphrase: currentPassphrase(),
-  })
-    .addOperation(
+  const sourceAccount = await loadClassicSource(publicKey);
+  const transaction = buildClassic(sourceAccount, [
       StellarSdk.Operation.allowTrust({
         trustor: holder,
         assetCode: code,
         authorize: Boolean(authorize),
       })
-    )
-    .setTimeout(180)
-    .build();
+    ], { timeout: 180 });
 
   return signAndSubmit(transaction, publicKey);
 }
@@ -2558,6 +2932,92 @@ async function dryRunPaymentTransaction(transaction) {
   }
 }
 
+const COMMIT_REVEAL_ERRORS = Object.freeze({
+  1: "The commitment hash must be exactly 32 bytes.",
+  2: "This slot already has a commitment and cannot be reused.",
+  3: "No commitment exists for this account and slot.",
+  4: "HashMismatch: the salt and value do not match the stored commitment.",
+  5: "AlreadyRevealed: this slot has already been revealed.",
+  6: "NotCommitter: only the original committer can reveal this slot.",
+});
+
+function describeCommitRevealError(error) {
+  // The shared decoder reads codes against the Kitewell table; this contract
+  // has its own, so map the raw code here.
+  const decodedCode =
+    error?.decoded?.category === "contract" ? error.decoded.code : null;
+  const message = error?.message || String(error ?? "");
+  const code = decodedCode ?? message.match(/Error\(Contract,\s*#(\d+)\)/i)?.[1];
+  if (code != null && COMMIT_REVEAL_ERRORS[code]) return COMMIT_REVEAL_ERRORS[code];
+  return decodedCode != null ? `The contract failed with error code ${decodedCode}.` : message;
+}
+
+/** Read the connected account's status for one byte32 commit-reveal slot. */
+export async function readByte32CommitRevealStatus(contractId, committer, id, context) {
+  if (!StellarSdk.StrKey.isValidContract(contractId)) {
+    throw new Error("Contract ID must be a valid Soroban contract strkey (C…).");
+  }
+  assertPublicKey(committer);
+  if (!id || typeof id.toXDR !== "function") {
+    throw new Error("A byte-string slot id is required.");
+  }
+  return withNetworkContext(context, async () => {
+    const contract = new StellarSdk.Contract(contractId);
+    const source = new StellarSdk.Account(ZERO_ADDRESS, "0");
+    const read = async (method) => {
+      const transaction = buildContractTx(
+        contract,
+        method,
+        [StellarSdk.nativeToScVal(committer, { type: "address" }), id],
+        source,
+        30
+      );
+      const simulation = await sorobanRpc.simulateTransaction(transaction);
+      if (simulation.error) {
+        throw new Error(describeCommitRevealError(new Error(simulation.error)));
+      }
+      return simulation.result?.retval
+        ? StellarSdk.scValToNative(simulation.result.retval)
+        : null;
+    };
+    const exists = Boolean(await read("has_commitment"));
+    const optionalRecord = exists ? await read("get_commitment") : null;
+    const record = Array.isArray(optionalRecord)
+      ? optionalRecord[0] ?? null
+      : optionalRecord;
+    return { exists, record };
+  });
+}
+
+/** Sign and submit only the byte32 contract's commit or reveal method. */
+export async function invokeByte32CommitReveal(
+  publicKey,
+  contractId,
+  method,
+  args,
+  context
+) {
+  assertPublicKey(publicKey);
+  if (!StellarSdk.StrKey.isValidContract(contractId)) {
+    throw new Error("Contract ID must be a valid Soroban contract strkey (C…).");
+  }
+  const expectedLength = method === "commit" ? 3 : method === "reveal" ? 4 : 0;
+  if (!expectedLength || !Array.isArray(args) || args.length !== expectedLength ||
+      args.some((arg) => !arg || typeof arg.toXDR !== "function")) {
+    throw new Error("Invalid byte32 commit-reveal call.");
+  }
+  return withNetworkContext(context, async () => {
+    const contract = new StellarSdk.Contract(contractId);
+    const sourceAccount = await sorobanRpc.getAccount(publicKey);
+    const transaction = buildContractTx(contract, method, args, sourceAccount, 180);
+    try {
+      return await prepareSignSubmit(transaction, publicKey, "Commit-reveal");
+    } catch (error) {
+      throw new Error(describeCommitRevealError(error), { cause: error });
+    }
+  });
+}
+
 function eventContractId(event) {
   const id = event?.contractId;
   if (!id) return null;
@@ -2565,6 +3025,14 @@ function eventContractId(event) {
   if (typeof id.contractId === "function") return id.contractId();
   if (typeof id.toString === "function") return id.toString();
   return String(id);
+}
+
+function addressTopic(topic) {
+  return (
+    topic &&
+    typeof topic.switch === "function" &&
+    topic.switch().value === 18
+  );
 }
 
 /**
@@ -2625,6 +3093,26 @@ export function mapKitewellEvents(rawEvents = [], contractId) {
       }
       if (kind === "paused") {
         return { ...common, type: "paused", functionName: "set_paused", paused: Boolean(value) };
+      }
+      if (kind === "moderate_remove" || kind === "lift_block") {
+        const topic1Raw = topic[1];
+        const address = addressTopic(topic1Raw) ? nativeOrValue(topic1Raw) : null;
+        if (address && StellarSdk.StrKey.isValidEd25519PublicKey(address)) {
+          return {
+            ...common,
+            type: kind,
+            functionName: kind,
+            address,
+            caller: address,
+            reason: Number(value),
+          };
+        }
+        return {
+          ...common,
+          type: "unknown",
+          functionName: null,
+          topics: topic.map((t) => nativeOrValue(t) ?? null),
+        };
       }
       // Unknown event type: keep with raw topics
       return {
@@ -2856,8 +3344,12 @@ export async function extendContractTtlWithFreighter(
     .setTimeout(180)
     .build();
 
-  const prepared = await sorobanRpc.prepareTransaction(transaction);
+  const prepared = await prepareSorobanTransaction(
+    (tx) => sorobanRpc.prepareTransaction(tx),
+    transaction
+  );
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  rememberSubmission(signedTx, { label: "extendTtl", sourceAccount: publicKey });
   const sendResult = await sorobanRpc.sendTransaction(signedTx);
 
   if (sendResult.status === "ERROR") {
@@ -2876,9 +3368,7 @@ export async function extendContractTtlWithFreighter(
       };
     }
     if (status.status === "FAILED") {
-      throw new Error(
-        `TTL extension failed on-chain. Tx hash: ${sendResult.hash}`
-      );
+      throw sorobanConfirmError("TTL extension", sendResult.hash, status);
     }
     await sleep(POLL_INTERVAL_MS);
   }
@@ -2888,22 +3378,6 @@ export async function extendContractTtlWithFreighter(
     liveUntilLedgerSeq: target,
     confirmed: false,
   };
-}
-
-async function getPaymentFee(server) {
-  if (typeof server.feeStats !== "function") return StellarSdk.BASE_FEE;
-
-  try {
-    const stats = await server.feeStats();
-    const charged = stats?.fee_charged;
-    const fee = charged?.p10 ?? charged?.mode ?? charged?.min;
-    const feeNumber = Number(fee);
-    return Number.isSafeInteger(feeNumber) && feeNumber > 0
-      ? feeNumber
-      : StellarSdk.BASE_FEE;
-  } catch {
-    return StellarSdk.BASE_FEE;
-  }
 }
 
 export async function preparePaymentWithFreighter(
@@ -2921,21 +3395,22 @@ export async function preparePaymentWithFreighter(
   const transactionMemo = createMemo(memoType, memo);
   const paymentAsset = resolvePaymentAsset(asset);
   const server = getServer();
-  const sourceAccount = await server.loadAccount(publicKey);
-  const fee = await getPaymentFee(server);
-  const txBuilder = new StellarSdk.TransactionBuilder(sourceAccount, {
-    fee: fee.toString(),
-    networkPassphrase: currentPassphrase(),
-  }).addOperation(
-    StellarSdk.Operation.payment({
-      destination,
-      asset: paymentAsset,
-      amount: amount.toString(),
-    })
+  const sourceAccount = await loadClassicAccount(
+    publicKey,
+    (id) => server.loadAccount(id),
+    { networkId: contextFor().id }
   );
-
-  if (transactionMemo) txBuilder.addMemo(transactionMemo);
-  const transaction = txBuilder.setTimeout(180).build();
+  const transaction = buildClassic(
+    sourceAccount,
+    [
+      StellarSdk.Operation.payment({
+        destination,
+        asset: paymentAsset,
+        amount: amount.toString(),
+      }),
+    ],
+    { memo: transactionMemo }
+  );
 
   await dryRunPaymentTransaction(transaction);
 
@@ -2955,7 +3430,9 @@ export async function preparePaymentWithFreighter(
             : memoType === "hash" && memo
               ? `Hash: ${memo}`
               : "None",
-      fee: fee.toString(),
+      fee: String(
+        Number(transaction.fee) / Math.max(1, transaction.operations.length)
+      ),
     },
   };
 }
@@ -2990,24 +3467,16 @@ export function buildSponsoredAccountCreationEnvelope({
 
   const sourceAccount = new StellarSdk.Account(sponsor, sequence);
 
-  return new StellarSdk.TransactionBuilder(sourceAccount, {
-    fee: StellarSdk.BASE_FEE,
-    networkPassphrase: currentPassphrase(),
-  })
-    .addOperation(
+  return buildClassic(sourceAccount, [
       StellarSdk.Operation.beginSponsoringFutureReserves({
         sponsoredId: newAccount,
-      })
-    )
-    .addOperation(
+      }),
       StellarSdk.Operation.createAccount({
         destination: newAccount,
         startingBalance: "0",
-      })
-    )
-    .addOperation(StellarSdk.Operation.endSponsoringFutureReserves())
-    .setTimeout(timeout)
-    .build();
+      }),
+      StellarSdk.Operation.endSponsoringFutureReserves()
+    ], { timeout: timeout });
 }
 
 /** True when `publicKey` already signed `transaction`. */
@@ -3097,7 +3566,11 @@ export async function sponsorAccountCreationWithFreighter(
   }
 
   const signed = await signWithFreighter(coSignedXdr, publicKey);
-  const result = await getServer().submitTransaction(signed);
+  const result = await submitSignedTransaction(signed, {
+    label: "sponsorAccount",
+    sourceAccount: publicKey,
+    bypassCoordinator: true,
+  });
 
   return {
     hash: result.hash,
@@ -3147,8 +3620,12 @@ export async function extendCodeTTL(publicKey, wasmHash, extendTo, currentLedger
     .setTimeout(180)
     .build();
 
-  const prepared = await sorobanRpc.prepareTransaction(transaction);
+  const prepared = await prepareSorobanTransaction(
+    (tx) => sorobanRpc.prepareTransaction(tx),
+    transaction
+  );
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
+  rememberSubmission(signedTx, { label: "extendCodeTtl", sourceAccount: publicKey });
   const result = await sorobanRpc.sendTransaction(signedTx);
 
   if (result.status === "ERROR") {
@@ -3176,7 +3653,27 @@ export async function confirmPaymentWithFreighter(prepared, publicKey) {
     prepared.transaction.toXDR(),
     publicKey
   );
-  return getServer().submitTransaction(signedTx);
+  return submitSignedTransaction(signedTx, { label: "payment", sourceAccount: publicKey });
+}
+
+/** Resubmit a stored signed envelope after the user asks for it. */
+export async function resubmitStoredEnvelope(envelopeXdr) {
+  const transaction = StellarSdk.TransactionBuilder.fromXDR(
+    envelopeXdr,
+    currentPassphrase()
+  );
+  const operations = transaction.innerTransaction?.operations || transaction.operations || [];
+  const soroban = operations.some(
+    (operation) =>
+      operation.type === "invokeHostFunction" ||
+      operation.type === "extendFootprintTtl" ||
+      operation.type === "restoreFootprint"
+  );
+  if (soroban) {
+    rememberSubmission(transaction, { label: "resubmit" });
+    return sorobanRpc.sendTransaction(transaction);
+  }
+  return submitSignedTransaction(transaction, { label: "resubmit" });
 }
 
 export function computeWasmHash(wasmBytes) {
@@ -3225,11 +3722,12 @@ export async function readPausedState(contractId) {
       if (sim.error.includes("MissingValue")) {
         return false;
       }
-      throw new Error(`paused() simulation failed: ${sim.error}`);
+      throw sorobanSimulateError(sim, { contractId, functionName: "paused" });
     }
     return sim.result?.retval ? Boolean(StellarSdk.scValToNative(sim.result.retval)) : false;
   } catch (err) {
-    if (err.message && err.message.includes("MissingValue")) {
+    const raw = `${err?.message || ""} ${err?.cause?.message || ""}`;
+    if (raw.includes("MissingValue")) {
       return false;
     }
     throw err;

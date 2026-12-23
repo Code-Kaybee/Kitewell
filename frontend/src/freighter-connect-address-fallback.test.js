@@ -6,7 +6,7 @@ const { getAddressMock, isConnectedMock, setAllowedMock } = vi.hoisted(() => ({
   setAllowedMock: vi.fn(),
 }));
 
-vi.mock("@stellar/freighter-api", () => ({
+const freighterApi = {
   getAddress: getAddressMock,
   isConnected: isConnectedMock,
   setAllowed: setAllowedMock,
@@ -16,7 +16,9 @@ vi.mock("@stellar/freighter-api", () => ({
     return { network: active.id, networkPassphrase: active.passphrase };
   }),
   signTransaction: vi.fn(),
-}));
+};
+const { installWalletStub } = await import("./walletTestUtils");
+installWalletStub(freighterApi);
 
 const { connectFreighterWallet } = await import("./freighter");
 

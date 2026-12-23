@@ -32,14 +32,47 @@ export function decodeBuilderName(option) {
 }
 
 /**
+ * Decode the `Option<Removal>` returned by `removal_of`.
+ *
+ * @param {unknown} option
+ * @returns {{ moderator: string, reason: number, ledger: number }|null}
+ */
+export function decodeRemoval(option) {
+  if (option === null || option === undefined) return null;
+  const native = StellarSdk.scValToNative(option);
+  const record = Array.isArray(native) ? native[0] : native;
+  if (!record || typeof record !== "object") return null;
+  const reason = Number(record.reason);
+  if (!Number.isFinite(reason)) return null;
+  return {
+    moderator: record.moderator ?? null,
+    reason,
+    ledger: Number(record.ledger) || 0,
+  };
+}
+
+/**
  * Shape the lookup result for the panel: a registered builder shows its stored
- * name, an unregistered address shows a clear message instead of a blank name.
+ * name, a moderator-blocked address shows "removed by moderator" with the
+ * reason code, and an unregistered address shows a clear message.
  *
  * @param {string} address
  * @param {string|null} name
- * @returns {{ address: string, name: string|null, registered: boolean, label: string }}
+ * @param {{ reason: number }|null} [removal]
+ * @returns {{ address: string, name: string|null, registered: boolean, label: string, blocked?: boolean, reason?: number }}
  */
-export function describeBuilderLookup(address, name) {
+export function describeBuilderLookup(address, name, removal = null) {
+  if (removal && Number.isFinite(Number(removal.reason))) {
+    const reason = Number(removal.reason);
+    return {
+      address,
+      name: null,
+      registered: false,
+      blocked: true,
+      reason,
+      label: `removed by moderator (reason ${reason})`,
+    };
+  }
   const registered = typeof name === "string" && name.trim() !== "";
   return {
     address,
@@ -55,9 +88,14 @@ export function describeBuilderLookup(address, name) {
  *
  * @param {(address: string) => Promise<unknown>} simulate runs get_builder
  * @param {string} address
+ * @param {(address: string) => Promise<unknown>} [simulateRemoval] runs removal_of
  */
-export async function lookupRegisteredBuilder(simulate, address) {
+export async function lookupRegisteredBuilder(simulate, address, simulateRemoval) {
   const normalized = normalizeBuilderAddress(address);
   const option = await simulate(normalized);
-  return describeBuilderLookup(normalized, decodeBuilderName(option));
+  let removal = null;
+  if (typeof simulateRemoval === "function") {
+    removal = decodeRemoval(await simulateRemoval(normalized));
+  }
+  return describeBuilderLookup(normalized, decodeBuilderName(option), removal);
 }

@@ -1,5 +1,6 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import * as StellarSdk from "@stellar/stellar-sdk";
+import { installWalletStub, resetWalletAdapter } from "./walletTestUtils";
 import {
   buildRevokeSponsorshipTransaction,
   describeEndSponsorship,
@@ -14,7 +15,10 @@ import {
  * sponsored account and the entry.
  */
 
-const SPONSOR = StellarSdk.Keypair.random().publicKey();
+const SPONSOR_KEYPAIR = StellarSdk.Keypair.random();
+const SPONSOR = SPONSOR_KEYPAIR.publicKey();
+
+afterEach(() => resetWalletAdapter());
 const SPONSORED = StellarSdk.Keypair.random().publicKey();
 const ISSUER = StellarSdk.Keypair.random().publicKey();
 
@@ -116,19 +120,18 @@ describe("endSponsorshipWithFreighter", () => {
 
   it("signs the revoke transaction and submits it once", async () => {
     const server = horizonStub();
-    const signer = StellarSdk.Keypair.random();
     const sign = vi.fn(async (xdr) => {
       const transaction = StellarSdk.TransactionBuilder.fromXDR(
         xdr,
         StellarSdk.Networks.TESTNET
       );
-      transaction.sign(signer);
+      transaction.sign(SPONSOR_KEYPAIR);
       return { signedTxXdr: transaction.toXDR() };
     });
+    installWalletStub({ signTransaction: sign });
 
     const result = await endSponsorshipWithFreighter(SPONSOR, TRUSTLINE_ROW, {
       server,
-      sign,
     });
 
     expect(sign).toHaveBeenCalledTimes(1);
@@ -146,9 +149,10 @@ describe("endSponsorshipWithFreighter", () => {
   it("cancelling in Freighter signs nothing further and submits nothing", async () => {
     const server = horizonStub();
     const sign = vi.fn().mockResolvedValue({ error: { message: "User declined." } });
+    installWalletStub({ signTransaction: sign });
 
     await expect(
-      endSponsorshipWithFreighter(SPONSOR, TRUSTLINE_ROW, { server, sign })
+      endSponsorshipWithFreighter(SPONSOR, TRUSTLINE_ROW, { server })
     ).rejects.toThrow("User declined.");
 
     expect(server.submitTransaction).not.toHaveBeenCalled();
@@ -157,9 +161,10 @@ describe("endSponsorshipWithFreighter", () => {
   it("refuses an unidentifiable row before loading the account or signing", async () => {
     const server = horizonStub();
     const sign = vi.fn();
+    installWalletStub({ signTransaction: sign });
 
     await expect(
-      endSponsorshipWithFreighter(SPONSOR, { entryType: "offer" }, { server, sign })
+      endSponsorshipWithFreighter(SPONSOR, { entryType: "offer" }, { server })
     ).rejects.toThrow(/cannot be identified/);
 
     expect(server.loadAccount).not.toHaveBeenCalled();

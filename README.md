@@ -17,13 +17,15 @@ When you apply the repo on Drips, tag / describe it across all three layers:
 ```
 kitewell/
 ├── frontend/          # Freighter connect, fund, trustlines, send, history, lab panel
-├── backend/           # /health, /api/network, /api/account, /api/payments
+├── backend/           # /health, /api/network, account, payment and batch reads
 ├── contracts/         # Soroban kitewell crate
 ├── docs/              # Wave backlog notes
 └── README.md
 ```
 
 ## Quick start
+
+Requires Node.js 22.13 or later (the optional fee-bump sponsor uses `node:sqlite`).
 
 ```bash
 # install JS workspaces
@@ -49,11 +51,46 @@ The backend (`backend/`) is configured entirely through environment variables:
 | `NETWORK` | `TESTNET` | Network label reported by `/health` and `/api/network` |
 | `FRIENDBOT_URL` | `https://friendbot.stellar.org` | Friendbot funding endpoint |
 | `EXPLORER_BASE` | `https://stellar.expert/explorer/testnet` | Block explorer base for deep links |
-| `KITEWELL_CONTRACT_ID` | _(unset)_ | Soroban contract ID once `contracts/kitewell` is deployed |
-| `RATE_LIMIT_WINDOW_MS` | `60000` | Fixed-window duration for the per-IP rate limiter on `/api/*` |
-| `RATE_LIMIT_MAX` | `60` | Max requests per IP per window; excess requests get `429` with a `Retry-After` header |
+| `KITEWELL_CONTRACT_ID_TESTNET` | _(unset)_ | Kitewell contract id on Testnet |
+| `KITEWELL_CONTRACT_ID_FUTURENET` | _(unset)_ | Kitewell contract id on Futurenet |
+| `KITEWELL_CONTRACT_ID` | _(unset)_ | Contract id for `NETWORK`, used when that network's own variable is unset |
+| `RATE_LIMIT_WINDOW_MS` | `60000` | Time for an empty rate-limit bucket to refill |
+| `RATE_LIMIT_CHEAP_MAX`, `RATE_LIMIT_UPSTREAM_MAX`, `RATE_LIMIT_STREAMS_MAX`, `RATE_LIMIT_WRITES_MAX` | `120`, `60`, `20`, `20` | Requests per client per window for each route group; `0` disables the group |
+| `RATE_LIMIT_MAX` | _(unset)_ | One budget for every group not set individually |
+| `RATE_LIMIT_IPV6_PREFIX` | `64` | Leading bits that identify an IPv6 client |
+| `RATE_LIMIT_MAX_ENTRIES` | `10000` | Buckets kept in memory |
+| `RATE_LIMIT_SUBJECT_GROUPS` | _(unset)_ | Groups that count a signed-in caller by identity |
+| `TRUST_PROXY` | _(unset)_ | Trusted reverse proxies: a hop count, or a list of addresses or CIDR ranges |
+| `STORE_DRIVER` | `file` | Persistence driver: `file` (durable JSON snapshot) or `memory` (ephemeral) |
+| `STORE_PATH` | `./data/kitewell-store.json` | File path used when `STORE_DRIVER=file` |
 
-Rate limiting is per-IP and in-memory (no external store); responses include `RateLimit-Limit`, `RateLimit-Remaining`, and `RateLimit-Reset` headers. Every request emits one structured JSON log line with `method`, `path`, `status`, and `ms`.
+The backend opens the configured store at startup, applies numbered schema
+migrations in a transaction, and refuses to start when the on-disk version is
+newer than the code. The first migration writes only metadata; later features
+add their own tables. `backend/data/` is gitignored.
+
+Rate limiting is per client and route group, and in memory; see [Rate limiting](docs/api.md#rate-limiting). Behind a reverse proxy, set `TRUST_PROXY`, or every visitor shares the proxy's budget. Every request emits one structured JSON log line with `method`, `path`, `status`, and `ms`.
+
+Every response has `X-Content-Type-Options`, `Referrer-Policy`, `Cross-Origin-Resource-Policy` and a `Content-Security-Policy` that lets a browser load nothing from it. Account, payment and builder answers also have `Cache-Control: no-store`.
+
+## Content security policy
+
+`npm run build -w frontend` adds a `Content-Security-Policy` meta tag to the page (`frontend/csp.js`), because the static host cannot send headers. Scripts, styles and fonts come only from the site itself. The dev server has no policy, since hot reload needs inline scripts.
+
+`connect-src` lists the backend (`VITE_API_BASE`) and the preset Horizon, Soroban RPC and Friendbot URLs. It also allows any other `https:` host: custom networks, federation addresses and `stellar.toml` lookups use hosts that are not known at build time. Build with `VITE_CSP_PRESET_HOSTS_ONLY=true` to drop that allowance and those features. A custom network on plain `http:` is not supported either way.
+
+A meta tag cannot set `frame-ancestors`. To stop other sites from framing the page, the host has to send that header.
+
+The policy also allows `manifest-src 'self'` and `worker-src 'self'`; without them `default-src 'none'` would block the manifest and the service worker below.
+
+## Install and offline use
+
+A production build (`npm run build -w frontend`) is an installable web app: it ships `manifest.webmanifest` and a service worker (`frontend/pwa.js` writes `sw.js` after the bundle, from `frontend/pwa/sw.js`). The worker keeps the app shell, scripts, styles and fonts of one release in a cache of its own, so a reload offline shows the Lab instead of a blank page. It answers only those files and page navigations; Horizon, RPC and API requests never go through it and are never cached. The dev server registers no worker.
+
+- A new release installs in the background and waits. The page asks, and only "Update now" applies it and reloads, so a half-completed flow is never interrupted.
+- Offline, the header says so, the last balances saved for the current network (and the connected account) are shown read-only with their age, and every tab that builds, signs or submits is disabled with the reason. Decode and Muxed need no network and stay usable.
+- Back online, the Lab refreshes once and reconciles pending submissions before it re-enables actions.
+- The saved balances live in the browser store (`accountSnapshot`, the five most recent accounts, public data only). They appear under Browser storage, can be exported, and can be cleared there.
 
 ## Demo
 
@@ -67,9 +104,11 @@ cargo test --manifest-path contracts/kitewell/Cargo.toml
 cargo build --manifest-path contracts/Cargo.toml --target wasm32v1-none --release
 ```
 
-Deploy steps: [contracts/README.md](./contracts/README.md). After deploy, set `KITEWELL_CONTRACT_ID` for the backend.
+Deploy steps: [contracts/README.md](./contracts/README.md). After deploy, set `KITEWELL_CONTRACT_ID_TESTNET` (or `_FUTURENET`) for the backend. An invalid id stops the server at startup and names the variable.
 
-With no `KITEWELL_CONTRACT_ID` configured, the **Lab** tab can also deploy the existing `contracts/kitewell` Wasm directly: choose the locally built `kitewell.wasm`, sign upload → create → `init(connected account)`, then copy the new id. The id is used for Lab reads and registers for that session only — the panel never writes backend env vars; it shows the `KITEWELL_CONTRACT_ID=...` line to set yourself. A second deploy in the same session asks for confirmation and keeps the first id visible.
+When the backend has no id for the selected network, the **Lab** tab can also deploy the existing `contracts/kitewell` Wasm directly on Testnet: choose the locally built `kitewell.wasm`, sign upload → create (constructor admin = connected account), then copy the new id. The browser stores the id, the create transaction hash and its ledger for that network's passphrase, so it survives a reload and is never used on another network. Another deploy asks for confirmation and keeps earlier ids listed.
+
+The Lab uses one id everywhere: the newest one deployed from this browser, or the backend's when there is none. It shows both and marks the active one. **Remove** forgets a stored id and returns to the backend's. A custom network has no backend id. Stored ids also work while the backend is offline. The panel never writes backend env vars.
 
 ### Tests (JS)
 
@@ -116,6 +155,10 @@ The Testnet lab UI, using the existing assets in [`screenshots/`](./screenshots)
 - Lab panel for API + contract status
 - Lab tab Soroban registry: Freighter-signed `register(caller, name)` check-in + `lab_name` / `builder_count` / `get_builder` reads
 - Lab tab deploy: install the built `kitewell.wasm`, run `init(connected account)`, and use the new id for the session
+- Contract data tab: inspect instance storage and entered persistent/temporary keys, query contract events by ledger range and topic pattern, page with the RPC cursor, and export JSON
+- Commit-reveal tab: locally hash UTF-8 salt/value bytes for `byte32_commit_reveal`, download a recovery backup, submit commit/reveal calls through Freighter, and inspect the connected account's slot status
+- Portfolio tab: save, label, reorder, and remove up to 20 public account addresses per network; refresh balances in a batch and view combined per-asset totals. Watch lists are included in Browser storage JSON export/import.
+- Full export tab: stream selected account operations over an inclusive UTC date range to CSV or JSON Lines, with progress, cancel/resume cursor, fees, and memo fields. Chunked file writing requires a browser with the File System Access API.
 
 Send supports optional text memos up to 28 UTF-8 bytes, uint64 ID memos, and 32-byte hash memos.
 The reserve calculator and transaction checks use the base reserve reported by the latest

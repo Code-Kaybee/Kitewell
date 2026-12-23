@@ -13,7 +13,7 @@ const { loadAccountMock, submitTransactionMock, signTransactionMock } =
     signTransactionMock: vi.fn(),
   }));
 
-vi.mock("@stellar/freighter-api", () => ({
+const freighterApi = {
   getNetwork: vi.fn().mockResolvedValue({
     network: "TESTNET",
     networkPassphrase: "Test SDF Network ; September 2015",
@@ -26,7 +26,9 @@ vi.mock("@stellar/freighter-api", () => ({
   setAllowed: vi.fn(),
   getAddress: vi.fn(),
   signTransaction: signTransactionMock,
-}));
+};
+const { installWalletStub } = await import("./walletTestUtils");
+installWalletStub(freighterApi);
 
 vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
   const actual = await importOriginal();
@@ -113,10 +115,18 @@ describe("sponsorTrustlineWithFreighter", () => {
   });
 
   it("does not submit when the sponsored account signature is missing", async () => {
-    signTransactionMock.mockImplementation(signWith(SPONSOR_KEYPAIR));
+    // The sponsor signs; for the sponsored account the wallet answers with a
+    // signature by some other account instead of the sponsored one.
+    const outsider = StellarSdk.Keypair.random();
+    signTransactionMock.mockImplementation(async (xdr, options) =>
+      options.address === SPONSORED
+        ? signWith(outsider)(xdr, { ...options, address: outsider.publicKey() })
+        : signWith(SPONSOR_KEYPAIR)(xdr, options)
+    );
 
+    // The wallet boundary refuses an envelope the sponsored account did not sign.
     await expect(sponsorTrustlineWithFreighter(form)).rejects.toThrow(
-      /Both the sponsor and the sponsored account must sign/
+      new RegExp(`did not sign with ${SPONSORED}|Both the sponsor and the sponsored account must sign`)
     );
 
     expect(submitTransactionMock).not.toHaveBeenCalled();

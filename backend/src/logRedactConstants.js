@@ -18,5 +18,6 @@ export const DEFAULT_SENSITIVE_FIELDS = Object.freeze([
   "authorization",
   "apiKey",
   "seed",
+  "sponsorSeed",
   "privateKey",
 ]);

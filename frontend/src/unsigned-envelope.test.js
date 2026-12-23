@@ -15,7 +15,7 @@ const { loadAccountMock, submitTransactionMock, signTransactionMock } =
     signTransactionMock: vi.fn(),
   }));
 
-vi.mock("@stellar/freighter-api", () => ({
+const freighterApi = {
   isConnected: vi.fn(),
   setAllowed: vi.fn(),
   getAddress: vi.fn(),
@@ -25,7 +25,9 @@ vi.mock("@stellar/freighter-api", () => ({
     return { network: active.id, networkPassphrase: active.passphrase };
   }),
   signTransaction: signTransactionMock,
-}));
+};
+const { installWalletStub } = await import("./walletTestUtils");
+installWalletStub(freighterApi);
 
 vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
   const actual = await importOriginal();
@@ -50,6 +52,7 @@ const {
   submitEnvelopeWithFreighter,
   sendPaymentWithFreighter,
 } = await import("./freighter");
+const { resetSequenceCoordinator } = await import("./sequenceCoordinator");
 
 const SOURCE = StellarSdk.Keypair.random().publicKey();
 const DESTINATION = StellarSdk.Keypair.random().publicKey();
@@ -160,6 +163,8 @@ describe("sendPaymentWithFreighter", () => {
       vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
 
       const previewed = await buildPaymentEnvelope(SOURCE, DESTINATION, "10");
+      // The preview reserved a sequence; release it so this send rebuilds the same envelope.
+      resetSequenceCoordinator();
       await sendPaymentWithFreighter(SOURCE, DESTINATION, "10");
 
       expect(signTransactionMock).toHaveBeenCalledTimes(1);

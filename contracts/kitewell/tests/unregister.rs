@@ -5,7 +5,7 @@ use soroban_sdk::{testutils::Address as _, Address, Env, String};
 fn unregister_happy_path() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
+    let id = env.register(Kitewell, (Address::generate(&env),));
     let client = KitewellClient::new(&env, &id);
     let a = Address::generate(&env);
 
@@ -24,7 +24,7 @@ fn unregister_happy_path() {
 fn unregister_rejects_not_registered() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
+    let id = env.register(Kitewell, (Address::generate(&env),));
     let client = KitewellClient::new(&env, &id);
     let stranger = Address::generate(&env);
 
@@ -40,12 +40,11 @@ fn unregister_rejects_not_registered() {
 fn unregister_rejects_when_paused() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &id);
     let admin = Address::generate(&env);
+    let id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &id);
     let a = Address::generate(&env);
 
-    client.init(&admin);
     client.register(&a, &String::from_str(&env, "cem"));
     client.set_paused(&admin, &true);
 
@@ -60,11 +59,14 @@ fn unregister_rejects_when_paused() {
 #[test]
 fn unregister_requires_caller_auth() {
     let env = Env::default();
-    let id = env.register(Kitewell, ());
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let id = env.register(Kitewell, (admin,));
     let client = KitewellClient::new(&env, &id);
     let caller = Address::generate(&env);
 
-    // No auth mocked: the require_auth gate rejects the call.
+    // Drop constructor auths so the later unregister is unauthenticated.
+    env.set_auths(&[]);
     assert!(client.try_unregister(&caller).is_err());
     assert_eq!(client.builder_count(), 0);
 }
@@ -73,7 +75,7 @@ fn unregister_requires_caller_auth() {
 fn re_registering_after_unregister_counts_as_new() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
+    let id = env.register(Kitewell, (Address::generate(&env),));
     let client = KitewellClient::new(&env, &id);
     let a = Address::generate(&env);
 
@@ -96,7 +98,7 @@ fn re_registering_after_unregister_counts_as_new() {
 fn unregister_leaves_other_builders_untouched() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
+    let id = env.register(Kitewell, (Address::generate(&env),));
     let client = KitewellClient::new(&env, &id);
     let a = Address::generate(&env);
     let b = Address::generate(&env);

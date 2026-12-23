@@ -5,7 +5,7 @@ import { renderElement, expectNoA11yViolations } from "./a11y";
 import AccessibleDialog from "./AccessibleDialog";
 import TabBar from "./TabBar";
 import LabField from "./LabField";
-import Announcer from "./Announcer";
+import Announcer from "./Announcer.jsx";
 import { announce, clearAnnouncementsForTests } from "./announcer";
 import { act } from "react";
 

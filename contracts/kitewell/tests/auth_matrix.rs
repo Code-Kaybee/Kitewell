@@ -3,7 +3,7 @@ use soroban_sdk::testutils::EnvTestConfig;
 
 use soroban_sdk::{
     testutils::{
-        Address as _, AuthorizedFunction, AuthorizedInvocation, Events as _, MockAuth,
+        Address as _, AuthorizedFunction, AuthorizedInvocation, Events as _, Ledger as _, MockAuth,
         MockAuthInvoke,
     },
     vec, Address, Env, IntoVal, String, Symbol, Val, Vec,
@@ -67,73 +67,111 @@ fn check(env: &Env, contract: &Address, wrong: &Address, case: Case<'_>) {
     );
 }
 
+fn execute_latest(env: &Env, client: &KitewellClient, caller: &Address) {
+    let page = client.pending_actions(&0, &50);
+    let pending = page.get(page.len() - 1).expect("queued action");
+    env.ledger().with_mut(|info| {
+        info.sequence_number = pending.earliest_ledger;
+    });
+    env.mock_all_auths();
+    client.execute(caller, &pending.id);
+}
+
 #[test]
 fn every_mutator_requires_the_expected_signer_and_invocation() {
     let env = Env::new_with_config(EnvTestConfig {
         capture_snapshot_at_drop: false,
     });
-    let contract = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &contract);
     let admin = Address::generate(&env);
+    // The constructor's own admin authorisation is covered in constructor.rs.
+    env.mock_all_auths();
+    let contract = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &contract);
     let next = Address::generate(&env);
     let wrong = Address::generate(&env);
     let builder = Address::generate(&env);
     let name = String::from_str(&env, "builder");
     let updated = String::from_str(&env, "renamed");
 
-    let cases = [
-        Case {
-            name: "init",
-            signer: &admin,
-            args: vec![&env, admin.into_val(&env)],
-            event_count: 0,
-        },
+    check(
+        &env,
+        &contract,
+        &wrong,
         Case {
             name: "propose_admin",
             signer: &admin,
             args: vec![&env, admin.into_val(&env), next.into_val(&env)],
-            event_count: 0,
+            event_count: 1,
         },
+    );
+    execute_latest(&env, &client, &admin);
+    check(
+        &env,
+        &contract,
+        &wrong,
         Case {
             name: "accept_admin",
             signer: &next,
             args: vec![&env, next.into_val(&env)],
-            event_count: 0,
+            event_count: 2,
         },
+    );
+    check(
+        &env,
+        &contract,
+        &wrong,
         Case {
             name: "set_paused",
             signer: &next,
             args: vec![&env, next.into_val(&env), true.into_val(&env)],
             event_count: 1,
         },
+    );
+    check(
+        &env,
+        &contract,
+        &wrong,
         Case {
             name: "set_paused",
             signer: &next,
             args: vec![&env, next.into_val(&env), false.into_val(&env)],
             event_count: 1,
         },
+    );
+    execute_latest(&env, &client, &next);
+    check(
+        &env,
+        &contract,
+        &wrong,
         Case {
             name: "register",
             signer: &builder,
             args: vec![&env, builder.into_val(&env), name.into_val(&env)],
             event_count: 1,
         },
+    );
+    check(
+        &env,
+        &contract,
+        &wrong,
         Case {
             name: "rename",
             signer: &builder,
             args: vec![&env, builder.into_val(&env), updated.into_val(&env)],
             event_count: 0,
         },
+    );
+    check(
+        &env,
+        &contract,
+        &wrong,
         Case {
             name: "unregister",
             signer: &builder,
             args: vec![&env, builder.into_val(&env)],
             event_count: 0,
         },
-    ];
-    for case in cases {
-        check(&env, &contract, &wrong, case);
-    }
+    );
     assert_eq!(client.get_admin(), Some(next));
     assert_eq!(client.builder_count(), 0);
 }

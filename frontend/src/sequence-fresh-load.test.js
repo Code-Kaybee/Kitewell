@@ -12,7 +12,7 @@ const { horizonServerMock, signTransactionMock } = vi.hoisted(() => ({
   signTransactionMock: vi.fn(),
 }));
 
-vi.mock("@stellar/freighter-api", () => ({
+const freighterApi = {
   isConnected: vi.fn(),
   setAllowed: vi.fn(),
   getAddress: vi.fn(),
@@ -22,7 +22,9 @@ vi.mock("@stellar/freighter-api", () => ({
     return { network: active.id, networkPassphrase: active.passphrase };
   }),
   signTransaction: signTransactionMock,
-}));
+};
+const { installWalletStub } = await import("./walletTestUtils");
+installWalletStub(freighterApi);
 
 vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
   const actual = await importOriginal();
@@ -72,8 +74,9 @@ describe("sequence loading", () => {
         .setTimeout(180)
         .build();
 
-    const tx = buildRealTx(mockAccount);
-    signTransactionMock.mockResolvedValue({ signedTxXdr: tx.toXDR() });
+    buildRealTx(mockAccount);
+    // The wallet signs exactly the transaction it is given.
+    signTransactionMock.mockImplementation(async (xdr) => ({ signedTxXdr: xdr }));
 
     await sendPaymentWithFreighter(mockPublicKey, mockDestination, "10");
 

@@ -9,7 +9,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
  * omits `mode` entirely and pins the resulting operation.
  *
  * Nothing here touches the network or a Freighter wallet:
- * - `@stellar/freighter-api` is mocked; `signTransaction` echoes the unsigned
+ * - the wallet is an adapter stub (walletTestUtils); `signTransaction` echoes the unsigned
  *   XDR so the real SDK can re-parse it.
  * - The Horizon `Server` is mocked for `loadAccount` / `submitTransaction`.
  * - The real `Operation`, `TransactionBuilder`, `Asset`, and `Account` classes
@@ -23,7 +23,7 @@ const { loadAccountMock, submitTransactionMock, signTransactionMock } =
     signTransactionMock: vi.fn(),
   }));
 
-vi.mock("@stellar/freighter-api", () => ({
+const freighterApi = {
   isConnected: vi.fn(),
   setAllowed: vi.fn(),
   getAddress: vi.fn(),
@@ -33,7 +33,9 @@ vi.mock("@stellar/freighter-api", () => ({
     return { network: active.id, networkPassphrase: active.passphrase };
   }),
   signTransaction: signTransactionMock,
-}));
+};
+const { installWalletStub } = await import("./walletTestUtils");
+installWalletStub(freighterApi);
 
 vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
   const actual = await importOriginal();

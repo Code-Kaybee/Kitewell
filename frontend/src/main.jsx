@@ -2,11 +2,16 @@
 import { Buffer } from "buffer";
 import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
+import "@fontsource-variable/dm-sans/opsz.css";
+import "@fontsource-variable/dm-sans/opsz-italic.css";
+import "@fontsource-variable/syne/index.css";
 import "./App.css";
 import App from "./App.jsx";
 import BrowserStorageSettings from "./BrowserStorageSettings.jsx";
 import { reloadNetworkPreferences } from "./network";
 import { persistentStore } from "./persistentStore";
+import { enableDevelopmentWallet } from "./walletAdapter";
+import { startOfflineShell } from "./offlineShell";
 
 globalThis.Buffer = Buffer;
 
@@ -28,7 +33,10 @@ function Kitewell() {
   </>;
 }
 
-void persistentStore.open().then(() => {
+// Development serves fresh modules from memory, so a worker there would only serve stale ones.
+if (import.meta.env.PROD) void startOfflineShell();
+
+void Promise.all([persistentStore.open(), enableDevelopmentWallet()]).then(() => {
   reloadNetworkPreferences();
   createRoot(document.getElementById("root")).render(
     <StrictMode>

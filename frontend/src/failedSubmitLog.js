@@ -22,19 +22,24 @@ export function createFailedSubmitLog({ now = () => new Date() } = {}) {
    *   operationType: string,
    *   network: string,
    *   result: string,
-   *   time?: Date|string
+   *   time?: Date|string,
+   *   category?: string,
+   *   code?: number|null
    * }} entry
    */
-  function record({ operationType, network, result, time } = {}) {
+  function record({ operationType, network, result, time, category, code } = {}) {
     if (!result) return;
 
     const failedAt = time ? new Date(time) : now();
-    entries.push({
+    const entry = {
       time: failedAt.toISOString(),
       operationType: operationType || "unknown",
       network: network || "unknown",
       result: String(result),
-    });
+    };
+    if (category) entry.category = category;
+    if (code !== undefined) entry.code = code;
+    entries.push(entry);
   }
 
   function list() {

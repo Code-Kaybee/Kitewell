@@ -7,8 +7,8 @@
 use kitewell::{Error, Kitewell, KitewellClient};
 use soroban_sdk::{
     symbol_short,
-    testutils::{Address as _, Events as _},
-    vec, Address, Env, IntoVal, String, Val, Vec,
+    testutils::{Address as _, Events as _, Ledger as _},
+    vec, Address, Env, IntoVal, String, Symbol, Val, Vec,
 };
 
 /// The one event a successful `register` must publish: topics
@@ -45,7 +45,7 @@ fn paused_event(env: &Env, contract_id: &Address, paused: bool) -> (Address, Vec
 fn register_publishes_event_for_new_builder() {
     let env = Env::default();
     env.mock_all_auths();
-    let contract_id = env.register(Kitewell, ());
+    let contract_id = env.register(Kitewell, (Address::generate(&env),));
     let client = KitewellClient::new(&env, &contract_id);
     let caller = Address::generate(&env);
     let name = String::from_str(&env, "cem");
@@ -65,7 +65,7 @@ fn register_publishes_event_for_new_builder() {
 fn re_register_publishes_event_with_is_new_false() {
     let env = Env::default();
     env.mock_all_auths();
-    let contract_id = env.register(Kitewell, ());
+    let contract_id = env.register(Kitewell, (Address::generate(&env),));
     let client = KitewellClient::new(&env, &contract_id);
     let caller = Address::generate(&env);
 
@@ -88,7 +88,7 @@ fn re_register_publishes_event_with_is_new_false() {
 fn second_distinct_builder_is_also_is_new() {
     let env = Env::default();
     env.mock_all_auths();
-    let contract_id = env.register(Kitewell, ());
+    let contract_id = env.register(Kitewell, (Address::generate(&env),));
     let client = KitewellClient::new(&env, &contract_id);
     let first = Address::generate(&env);
     let second = Address::generate(&env);
@@ -112,11 +112,10 @@ fn second_distinct_builder_is_also_is_new() {
 fn pause_publishes_event_with_true() {
     let env = Env::default();
     env.mock_all_auths();
-    let contract_id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &contract_id);
     let admin = Address::generate(&env);
+    let contract_id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &contract_id);
 
-    client.init(&admin);
     client.set_paused(&admin, &true);
 
     assert_eq!(
@@ -129,17 +128,33 @@ fn pause_publishes_event_with_true() {
 fn unpause_publishes_event_with_false() {
     let env = Env::default();
     env.mock_all_auths();
-    let contract_id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &contract_id);
     let admin = Address::generate(&env);
+    let contract_id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &contract_id);
 
-    client.init(&admin);
     client.set_paused(&admin, &true);
     client.set_paused(&admin, &false);
+    let pending = client.pending_actions(&0, &10).get(0).unwrap();
+    env.ledger().with_mut(|info| {
+        info.sequence_number = pending.earliest_ledger;
+    });
+    client.execute(&admin, &pending.id);
 
     assert_eq!(
         env.events().all(),
-        vec![&env, paused_event(&env, &contract_id, false)]
+        vec![
+            &env,
+            paused_event(&env, &contract_id, false),
+            (
+                contract_id.clone(),
+                vec![
+                    &env,
+                    Symbol::new(&env, "executed").into_val(&env),
+                    pending.id.into_val(&env),
+                ],
+                admin.into_val(&env),
+            )
+        ]
     );
 }
 
@@ -147,12 +162,10 @@ fn unpause_publishes_event_with_false() {
 fn rejected_calls_publish_nothing() {
     let env = Env::default();
     env.mock_all_auths();
-    let contract_id = env.register(Kitewell, ());
-    let client = KitewellClient::new(&env, &contract_id);
     let admin = Address::generate(&env);
+    let contract_id = env.register(Kitewell, (admin.clone(),));
+    let client = KitewellClient::new(&env, &contract_id);
     let caller = Address::generate(&env);
-
-    client.init(&admin);
 
     // Baseline: a successful call does publish, so a later empty list means
     // "nothing published" rather than "no event was ever possible".
@@ -187,11 +200,14 @@ fn rejected_calls_publish_nothing() {
 #[test]
 fn unauthenticated_register_publishes_nothing() {
     let env = Env::default();
-    // Deliberately no `mock_all_auths`: `require_auth` fails first.
-    let contract_id = env.register(Kitewell, ());
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let contract_id = env.register(Kitewell, (admin,));
     let client = KitewellClient::new(&env, &contract_id);
     let caller = Address::generate(&env);
 
+    // Constructor needed auth; the register itself must still be unsigned.
+    env.set_auths(&[]);
     assert!(client
         .try_register(&caller, &String::from_str(&env, "builder"))
         .is_err());
@@ -201,7 +217,8 @@ fn unauthenticated_register_publishes_nothing() {
 #[test]
 fn read_methods_publish_nothing() {
     let env = Env::default();
-    let contract_id = env.register(Kitewell, ());
+    env.mock_all_auths();
+    let contract_id = env.register(Kitewell, (Address::generate(&env),));
     let client = KitewellClient::new(&env, &contract_id);
     let stranger = Address::generate(&env);
 

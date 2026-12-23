@@ -7,7 +7,7 @@ use soroban_sdk::{testutils::Address as _, Address, Env, String};
 fn register_adds_each_builder_to_the_index_once() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
+    let id = env.register(Kitewell, (Address::generate(&env),));
     let client = KitewellClient::new(&env, &id);
     let a = Address::generate(&env);
     let b = Address::generate(&env);
@@ -29,7 +29,7 @@ fn register_adds_each_builder_to_the_index_once() {
 fn second_register_does_not_add_a_second_index_row() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
+    let id = env.register(Kitewell, (Address::generate(&env),));
     let client = KitewellClient::new(&env, &id);
     let a = Address::generate(&env);
 
@@ -51,7 +51,7 @@ fn second_register_does_not_add_a_second_index_row() {
 fn unregister_removes_the_index_row() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
+    let id = env.register(Kitewell, (Address::generate(&env),));
     let client = KitewellClient::new(&env, &id);
     let a = Address::generate(&env);
     let b = Address::generate(&env);
@@ -72,7 +72,7 @@ fn unregister_removes_the_index_row() {
 fn list_builders_pages_without_erroring_past_the_end() {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Kitewell, ());
+    let id = env.register(Kitewell, (Address::generate(&env),));
     let client = KitewellClient::new(&env, &id);
     let a = Address::generate(&env);
     let b = Address::generate(&env);

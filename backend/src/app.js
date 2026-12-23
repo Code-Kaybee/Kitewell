@@ -2,13 +2,21 @@ import express from "express";
 import cors from "cors";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { mapBalances } from "./mapBalances.js";
-import { createRateLimiter } from "./rateLimit.js";
+import { parseTrustProxy } from "./clientKey.js";
+import { createMemoryStore, createRateLimiter, rateLimitOptionsFromEnv } from "./rateLimit.js";
 import { resolveNetwork, resolveRequestNetwork } from "./networkConfig.js";
+import { randomUUID } from "node:crypto";
+import { createSponsorService } from "./sponsorService.js";
+import { innerHashForAudit, SponsorRefusal } from "./sponsorPolicy.js";
 import { mapTransactionFee, mapTransactionSources } from "./transactionFee.js";
 import { createStreamGateway } from "./streamGateway.js";
-import { contractStatus, createSorobanRpcClient } from "./sorobanRpc.js";
+import { securityHeaders } from "./securityHeaders.js";
+import { resolveContractIds } from "./contractIds.js";
+import { createSorobanRpcClient, readContractInstance } from "./sorobanRpc.js";
+import { listRegistryEvents } from "./indexer.js";
 
 const BUILDER_PAGE_MAX = 50;
+const ACCOUNT_BATCH_MAX = 20;
 
 function pageNumber(value, fallback, label, min) {
   if (value === undefined) return fallback;
@@ -42,9 +50,24 @@ function readValue(result) {
  * @param {Record<string, string|undefined>} [options.env] Environment source;
  *   defaults to `process.env`.
  * @param {object} [options.streamLimits] Override stream limits for tests.
+ * @param {object} [options.store] Persistence handle from `openStore`. Tests
+ *   inject a memory driver; production passes the migrated file store.
+ * @param {object} [options.rateLimit] Limiter overrides: `store`, `now`,
+ *   `subjectOf` (see `createRateLimiter`).
  * @returns {import("express").Express} The configured app (not listening).
  */
-export function createApp({ horizon, rpc, env = process.env, streamLimits } = {}) {
+export function createApp({
+  horizon,
+  rpc,
+  env = process.env,
+  streamLimits,
+  store = null,
+  sponsorLedger,
+  sponsorRpc,
+  sponsorFetchRoot,
+  sponsorClock,
+  rateLimit: rateLimitOverrides,
+} = {}) {
   const {
     network: NETWORK,
     passphrase: NETWORK_PASSPHRASE,
@@ -54,12 +77,8 @@ export function createApp({ horizon, rpc, env = process.env, streamLimits } = {}
     sorobanRpcUrl: SOROBAN_RPC_URL,
   } = resolveNetwork(env);
 
-  /** Per-IP rate limiting on /api/* (in-memory, no external store) */
-  const RATE_LIMIT_WINDOW_MS = Number(env.RATE_LIMIT_WINDOW_MS) || 60_000;
-  const RATE_LIMIT_MAX = Number(env.RATE_LIMIT_MAX) || 60;
-
-  /** Optional: set after deploying contracts/kitewell on Testnet */
-  const KITEWELL_CONTRACT_ID = env.KITEWELL_CONTRACT_ID || null;
+  /** Kitewell contract id per network, `null` where none is configured. */
+  const contractIds = resolveContractIds(env, NETWORK);
 
   /** Horizon servers created lazily per network, so a read for one network
    * can never reuse a client pointed at another network's Horizon. */
@@ -104,8 +123,7 @@ export function createApp({ horizon, rpc, env = process.env, streamLimits } = {}
    * Sends a 400 and returns `null` for an unsupported value so every route
    * rejects unknown networks the same way.
    */
-  function requestNetwork(req, res) {
-    const requested = req.query.network ?? req.get("x-kitewell-network");
+  function requestNetwork(req, res, requested = req.query.network ?? req.get("x-kitewell-network")) {
     let config;
     try {
       config = resolveRequestNetwork(requested);
@@ -120,12 +138,21 @@ export function createApp({ horizon, rpc, env = process.env, streamLimits } = {}
     return {
       ...config,
       horizonUrl: isConfigured ? HORIZON_URL : config.horizonUrl,
+      friendbotUrl: isConfigured ? FRIENDBOT_URL : config.friendbotUrl,
       explorerBase: isConfigured ? EXPLORER_BASE : config.explorerBase,
       sorobanRpcUrl: isConfigured ? SOROBAN_RPC_URL : config.sorobanRpcUrl,
     };
   }
 
   const app = express();
+  // Forwarded addresses are ignored unless a trusted proxy is configured.
+  app.set("trust proxy", parseTrustProxy(env.TRUST_PROXY));
+  const sponsorService = env.SPONSOR_SEED ? createSponsorService({
+    env: { ...env, NETWORK, HORIZON_URL, SOROBAN_RPC_URL, KITEWELL_CONTRACT_ID: contractIds[NETWORK] ?? "" }, passphrase: NETWORK_PASSPHRASE, horizon: serverFor(NETWORK),
+    ledger: sponsorLedger, rpc: sponsorRpc, fetchRoot: sponsorFetchRoot, clock: sponsorClock,
+  }) : null;
+  app.locals.sponsorService = sponsorService;
+  app.locals.store = store;
   const readCache = new Map();
   const cacheVersion = new Map();
   const cacheKey = (network, address, route) => `${network}:${address}:${route}`;
@@ -176,12 +203,16 @@ export function createApp({ horizon, rpc, env = process.env, streamLimits } = {}
     next();
   }
 
-  /** Fixed-window per-IP rate limiter (own bucket map per app) */
+  /** Token buckets per client and route group (own store per app) */
+  const { maxEntries, ...rateLimitOptions } = rateLimitOptionsFromEnv(env);
   const rateLimit = createRateLimiter({
-    windowMs: RATE_LIMIT_WINDOW_MS,
-    max: RATE_LIMIT_MAX,
+    ...rateLimitOptions,
+    store: createMemoryStore({ maxEntries }),
+    ...rateLimitOverrides,
   });
 
+  app.disable("x-powered-by");
+  app.use(securityHeaders);
   app.use(cors({ origin: true }));
   app.use(express.json());
   app.use(requestLogger);
@@ -196,37 +227,93 @@ export function createApp({ horizon, rpc, env = process.env, streamLimits } = {}
     });
   });
 
-  app.get("/api/network", async (_req, res) => {
-    let status = KITEWELL_CONTRACT_ID ? "configured" : "not_deployed";
-    if (KITEWELL_CONTRACT_ID) {
+  function sponsorError(res, error, id) {
+    const known = error instanceof SponsorRefusal;
+    res.status(known ? error.status : 503).json({
+      error: known ? error.message : "Sponsor service unavailable.",
+      rule: known ? error.rule : "service_unavailable", requestId: id,
+    });
+  }
+
+  app.get("/api/sponsor/readiness", async (_req, res) => {
+    if (!sponsorService) return res.status(503).json({ ready: false, reason: "not_configured" });
+    try {
+      const balance = await sponsorService.balance();
+      res.status(balance < sponsorService.limits.lowBalance ? 503 : 200).json({
+        ready: balance >= sponsorService.limits.lowBalance,
+        sponsor: sponsorService.sponsor,
+        balanceStroops: String(balance),
+        lowBalanceStroops: String(sponsorService.limits.lowBalance),
+      });
+    } catch { res.status(503).json({ ready: false, reason: "balance_unavailable" }); }
+  });
+
+  app.get("/api/sponsor/challenge/:subject", (req, res) => {
+    if (!sponsorService) return res.status(503).json({ error: "Sponsor service unavailable." });
+    try { res.json(sponsorService.auth.challenge(req.params.subject)); }
+    catch (error) { sponsorError(res, error); }
+  });
+
+  app.post("/api/sponsor/session", (req, res) => {
+    if (!sponsorService) return res.status(503).json({ error: "Sponsor service unavailable." });
+    try { res.json(sponsorService.auth.open(req.body?.id, req.body?.xdr)); }
+    catch (error) { sponsorError(res, error); }
+  });
+
+  app.post("/api/sponsor/fee-bump", async (req, res) => {
+    const id = randomUUID();
+    if (!sponsorService) return res.status(503).json({ error: "Sponsor service unavailable.", requestId: id });
+    let subject = null;
+    try {
+      subject = sponsorService.auth.subject(req.get("authorization"));
+      if (typeof req.body?.innerXdr !== "string" || req.body.innerXdr.length > 100000 ||
+          typeof req.body?.network !== "string" ||
+          (req.body?.submit !== undefined && typeof req.body.submit !== "boolean")) {
+        throw new SponsorRefusal("request", "Provide innerXdr, network and optional submit boolean.");
+      }
+      const result = await sponsorService.request({ id, subject, xdr: req.body.innerXdr, network: req.body.network.toUpperCase(), submit: req.body.submit });
+      res.json({ ...result, requestId: id });
+    } catch (error) {
+      // The service records decisions made after authentication itself.
+      if (!subject || error.rule === "request") sponsorService.store.audit(id, subject, innerHashForAudit(req.body?.innerXdr, NETWORK_PASSPHRASE), error.rule || "session");
+      sponsorError(res, error, id);
+    }
+  });
+
+  app.get("/api/network", async (req, res) => {
+    // Without a selection this describes the server's own network.
+    const selected = req.query.network ?? req.get("x-kitewell-network");
+    const network = requestNetwork(req, res, selected ?? NETWORK);
+    if (!network) return;
+    const contractId = contractIds[network.network];
+    let instance = { status: contractId ? "configured" : "not_deployed", wasmHash: null };
+    if (contractId) {
       try {
-        status = await contractStatus(rpcFor(NETWORK), KITEWELL_CONTRACT_ID);
+        instance = await readContractInstance(rpcFor(network.network), contractId);
       } catch {
         // Keep network configuration available during RPC outages.
       }
     }
     res.json({
-      network: NETWORK,
-      horizonUrl: HORIZON_URL,
-      friendbotUrl: FRIENDBOT_URL,
-      explorerBase: EXPLORER_BASE,
-      sorobanRpcUrl: SOROBAN_RPC_URL,
-      passphrase: NETWORK_PASSPHRASE,
-      contract: {
-        kitewell: KITEWELL_CONTRACT_ID,
-        status,
-      },
+      network: network.network,
+      horizonUrl: network.horizonUrl,
+      friendbotUrl: network.friendbotUrl,
+      explorerBase: network.explorerBase,
+      sorobanRpcUrl: network.sorobanRpcUrl,
+      passphrase: network.passphrase,
+      contract: { kitewell: contractId, ...instance },
     });
   });
 
   function registryRequest(req, res) {
     const network = requestNetwork(req, res);
     if (!network) return null;
-    if (!KITEWELL_CONTRACT_ID) {
+    const contractId = contractIds[network.network];
+    if (!contractId) {
       res.status(503).json({ error: "Kitewell contract is not configured" });
       return null;
     }
-    return network;
+    return { ...network, contractId };
   }
 
   function registryFailure(res, error) {
@@ -243,16 +330,17 @@ export function createApp({ horizon, rpc, env = process.env, streamLimits } = {}
     const network = registryRequest(req, res);
     if (!network) return;
     const client = rpcFor(network.network);
+    const { contractId } = network;
     try {
       const [labName, builderCount, paused, admin, pendingAdmin] = await Promise.all([
-        client.simulateRead(KITEWELL_CONTRACT_ID, "lab_name"),
-        client.simulateRead(KITEWELL_CONTRACT_ID, "builder_count"),
-        client.simulateRead(KITEWELL_CONTRACT_ID, "paused"),
-        client.simulateRead(KITEWELL_CONTRACT_ID, "get_admin"),
-        client.simulateRead(KITEWELL_CONTRACT_ID, "get_pending_admin"),
+        client.simulateRead(contractId, "lab_name"),
+        client.simulateRead(contractId, "builder_count"),
+        client.simulateRead(contractId, "paused"),
+        client.simulateRead(contractId, "get_admin"),
+        client.simulateRead(contractId, "get_pending_admin"),
       ]);
       res.json({
-        contractId: KITEWELL_CONTRACT_ID,
+        contractId,
         labName: readValue(labName),
         builderCount: readValue(builderCount),
         paused: readValue(paused),
@@ -279,17 +367,18 @@ export function createApp({ horizon, rpc, env = process.env, streamLimits } = {}
       return res.status(400).json({ error: error.message });
     }
     const client = rpcFor(network.network);
+    const { contractId } = network;
     try {
       // The contract itself enforces a 50-address cap. Count determines whether
       // another page exists even when this request uses the full cap.
       const [page, count] = await Promise.all([
-        client.simulateRead(KITEWELL_CONTRACT_ID, "list_builders", [start, limit]),
-        client.simulateRead(KITEWELL_CONTRACT_ID, "builder_count"),
+        client.simulateRead(contractId, "list_builders", [start, limit]),
+        client.simulateRead(contractId, "builder_count"),
       ]);
       const addresses = readValue(page) || [];
       const rows = await Promise.all(addresses.map(async (address) => ({
         address,
-        name: readValue(await client.simulateRead(KITEWELL_CONTRACT_ID, "get_builder", [address])),
+        name: readValue(await client.simulateRead(contractId, "get_builder", [address])),
       })));
       const next = start + rows.length;
       res.json({ start, limit, rows, nextStart: next < readValue(count) ? next : null });
@@ -307,7 +396,7 @@ export function createApp({ horizon, rpc, env = process.env, streamLimits } = {}
     }
     try {
       const name = readValue(await rpcFor(network.network)
-        .simulateRead(KITEWELL_CONTRACT_ID, "get_builder", [address]));
+        .simulateRead(network.contractId, "get_builder", [address]));
       if (name === null) return res.status(404).json({ error: "Builder not found" });
       res.json({ address, name });
     } catch (error) {
@@ -356,6 +445,82 @@ export function createApp({ horizon, rpc, env = process.env, streamLimits } = {}
         detail: err?.message,
       });
     }
+  });
+
+  app.get("/api/accounts", async (req, res) => {
+    const rawAddresses = req.query.addresses;
+    if (typeof rawAddresses !== "string" || rawAddresses.length === 0) {
+      return res.status(400).json({ error: "Missing addresses query parameter" });
+    }
+
+    const requestedAddresses = rawAddresses.split(",");
+    if (requestedAddresses.length > ACCOUNT_BATCH_MAX) {
+      return res.status(400).json({
+        error: `At most ${ACCOUNT_BATCH_MAX} addresses may be requested`,
+      });
+    }
+    const addresses = [...new Set(requestedAddresses.map((address) => address.trim()))];
+
+    const network = requestNetwork(req, res);
+    if (!network) return;
+
+    const results = await Promise.all(addresses.map(async (address) => {
+      if (!StellarSdk.StrKey.isValidEd25519PublicKey(address)) {
+        return {
+          address,
+          account: null,
+          error: {
+            code: "invalid_address",
+            message: "Invalid Stellar public key",
+          },
+        };
+      }
+
+      const key = cacheKey(network.network, address, "account");
+      const owner = accountKey(network.network, address);
+      const version = cacheVersion.get(owner) || 0;
+      const hit = cached(key);
+      if (hit) return { address, account: hit, error: null };
+
+      try {
+        const account = await serverFor(network.network).loadAccount(address);
+        const mapped = {
+          id: account.id,
+          sequence: account.sequenceNumber(),
+          subentryCount: account.subentry_count,
+          lastModifiedLedger: account.last_modified_ledger ?? null,
+          thresholds: account.thresholds,
+          balances: mapBalances(account.balances),
+          signers: account.signers || [],
+          dataEntries: Object.entries(account.data_attr || {})
+            .sort(([left], [right]) => left.localeCompare(right))
+            .map(([name, value]) => ({ name, value })),
+          explorerUrl: `${network.explorerBase}/account/${address}`,
+        };
+        return {
+          address,
+          account: save(key, mapped, owner, version),
+          error: null,
+        };
+      } catch (err) {
+        const status = err?.response?.status;
+        return {
+          address,
+          account: null,
+          error: status === 404
+            ? {
+              code: "account_not_found",
+              message: `Account not found on ${network.label}. Fund with Friendbot first.`,
+            }
+            : {
+              code: "horizon_error",
+              message: "Horizon request failed",
+            },
+        };
+      }
+    }));
+
+    res.json({ results });
   });
 
   app.get("/api/payments/:address", async (req, res) => {
@@ -430,6 +595,24 @@ export function createApp({ horizon, rpc, env = process.env, streamLimits } = {}
         error: "Could not load payments",
         detail: err?.message,
       });
+    }
+  });
+
+  app.get("/api/registry/events", async (req, res) => {
+    if (!store) {
+      return res.status(503).json({ error: "Registry store is not available" });
+    }
+    try {
+      const page = await listRegistryEvents(store, {
+        cursor: req.query.cursor,
+        limit: req.query.limit,
+        kind: req.query.kind,
+        address: req.query.address,
+      });
+      res.json(page);
+    } catch (err) {
+      console.error("registry events:", err?.message);
+      res.status(500).json({ error: "Could not load registry events" });
     }
   });
 

@@ -12,7 +12,7 @@ const mockGetAccount = vi.fn();
 const mockPrepareTransaction = vi.fn();
 const mockSimulateTransaction = vi.fn();
 
-vi.mock("@stellar/freighter-api", () => ({
+const freighterApi = {
   getNetwork: vi.fn().mockResolvedValue({
     network: "TESTNET",
     networkPassphrase: "Test SDF Network ; September 2015",
@@ -29,7 +29,9 @@ vi.mock("@stellar/freighter-api", () => ({
   signTransaction: vi.fn().mockImplementation((xdr) => ({
     signedTxXdr: xdr,
   })),
-}));
+};
+const { installWalletStub } = await import("./walletTestUtils");
+installWalletStub(freighterApi);
 
 vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
   const actual = await importOriginal();
@@ -108,6 +110,85 @@ describe("readAdminState", () => {
 
     expect(result.admin).toBe(TEST_ADMIN);
     expect(result.pendingAdmin).toBe(TEST_NEW_ADMIN);
+    expect(result.roles).toEqual([]);
+  });
+
+  it("reads the connected wallet roles from has_role", async () => {
+    mockSimulateTransaction.mockImplementation(async (tx) => {
+      const method = tx.operations[0].func.value().functionName();
+
+      if (method === "get_admin") {
+        return {
+          error: null,
+          result: {
+            retval: StellarSdk.xdr.ScVal.scvVec([
+              StellarSdk.nativeToScVal(TEST_ADMIN, { type: "address" }),
+            ]),
+          },
+        };
+      }
+
+      if (method === "get_pending_admin") {
+        return {
+          error: null,
+          result: {
+            retval: StellarSdk.xdr.ScVal.scvVec([]),
+          },
+        };
+      }
+
+      if (method === "has_role") {
+        const role = StellarSdk.scValToNative(tx.operations[0].func.value().args()[1]);
+        const roleName = Array.isArray(role) ? role[0] : role;
+        return {
+          error: null,
+          result: {
+            retval: StellarSdk.nativeToScVal(roleName === "Admin" || roleName === "Pauser", {
+              type: "bool",
+            }),
+          },
+        };
+      }
+
+      return { error: "Unknown method" };
+    });
+
+    const result = await readAdminState(TEST_CONTRACT_ID, TEST_ADMIN);
+
+    expect(result.admin).toBe(TEST_ADMIN);
+    expect(result.roles).toEqual(["Admin", "Pauser"]);
+  });
+
+  it("falls back to the admin role when has_role is missing", async () => {
+    mockSimulateTransaction.mockImplementation(async (tx) => {
+      const method = tx.operations[0].func.value().functionName();
+
+      if (method === "get_admin") {
+        return {
+          error: null,
+          result: {
+            retval: StellarSdk.xdr.ScVal.scvVec([
+              StellarSdk.nativeToScVal(TEST_ADMIN, { type: "address" }),
+            ]),
+          },
+        };
+      }
+
+      if (method === "get_pending_admin") {
+        return {
+          error: null,
+          result: {
+            retval: StellarSdk.xdr.ScVal.scvVec([]),
+          },
+        };
+      }
+
+      return { error: "unknown method has_role" };
+    });
+
+    const result = await readAdminState(TEST_CONTRACT_ID, TEST_ADMIN);
+
+    expect(result.roles).toEqual(["Admin"]);
   });
 
   it("handles null admin when not initialized", async () => {

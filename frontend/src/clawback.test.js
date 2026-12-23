@@ -13,7 +13,7 @@ const { loadAccountMock, submitTransactionMock, signTransactionMock } =
     signTransactionMock: vi.fn(),
   }));
 
-vi.mock("@stellar/freighter-api", () => ({
+const freighterApi = {
   getNetwork: vi.fn().mockResolvedValue({
     network: "TESTNET",
     networkPassphrase: "Test SDF Network ; September 2015",
@@ -26,7 +26,9 @@ vi.mock("@stellar/freighter-api", () => ({
   setAllowed: vi.fn(),
   getAddress: vi.fn(),
   signTransaction: signTransactionMock,
-}));
+};
+const { installWalletStub } = await import("./walletTestUtils");
+installWalletStub(freighterApi);
 
 vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
   const actual = await importOriginal();

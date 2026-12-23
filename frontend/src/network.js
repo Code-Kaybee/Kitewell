@@ -1,5 +1,5 @@
+import { NETWORKS } from "./networkPresets.js";
 import { persistentStore } from "./persistentStore.js";
-import * as StellarSdk from "@stellar/stellar-sdk";
 import { fetchHorizonRoot } from "./api";
 
 /**
@@ -8,26 +8,7 @@ import { fetchHorizonRoot } from "./api";
  * Every Horizon URL, network passphrase, explorer base and Friendbot URL lives
  * here so switching networks never requires touching transaction code.
  */
-export const NETWORKS = {
-  TESTNET: {
-    id: "TESTNET",
-    label: "Testnet",
-    horizonUrl: "https://horizon-testnet.stellar.org",
-    rpcUrl: "https://soroban-testnet.stellar.org",
-    passphrase: StellarSdk.Networks.TESTNET,
-    explorerBase: "https://stellar.expert/explorer/testnet",
-    friendbotUrl: "https://friendbot.stellar.org",
-  },
-  FUTURENET: {
-    id: "FUTURENET",
-    label: "Futurenet",
-    horizonUrl: "https://horizon-futurenet.stellar.org",
-    rpcUrl: "https://rpc-futurenet.stellar.org",
-    passphrase: StellarSdk.Networks.FUTURENET,
-    explorerBase: "https://stellar.expert/explorer/futurenet",
-    friendbotUrl: null,
-  },
-};
+export { NETWORKS };
 
 export const RPC_HEALTH_TIMEOUT_MS = 3000;
 

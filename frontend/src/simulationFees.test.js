@@ -16,7 +16,7 @@ const { sorobanServerMock, signTransactionMock } = vi.hoisted(() => ({
   signTransactionMock: vi.fn(),
 }));
 
-vi.mock("@stellar/freighter-api", () => ({
+const freighterApi = {
   isConnected: vi.fn(),
   setAllowed: vi.fn(),
   getAddress: vi.fn(),
@@ -26,7 +26,9 @@ vi.mock("@stellar/freighter-api", () => ({
     networkPassphrase: "Test SDF Network ; September 2015",
   }),
   signTransaction: signTransactionMock,
-}));
+};
+const { installWalletStub } = await import("./walletTestUtils");
+installWalletStub(freighterApi);
 
 vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
   const actual = await importOriginal();
@@ -202,6 +204,8 @@ describe("simulateRegisterBuilder", () => {
 
     expect(fees).toEqual({
       error: null,
+      decoded: null,
+      diagnostics: [],
       inclusionFee: "100",
       resourceFee: "4321",
       totalFee: "4421",
@@ -212,6 +216,24 @@ describe("simulateRegisterBuilder", () => {
     // Simulation is read-only: no Freighter prompt, no submission.
     expect(signTransactionMock).not.toHaveBeenCalled();
     expect(sorobanServerMock.sendTransaction).not.toHaveBeenCalled();
+  });
+
+  it("maps a Blocked register simulation before Freighter opens", async () => {
+    sorobanServerMock.getAccount.mockResolvedValue(
+      new StellarSdk.Account(USER, "7")
+    );
+    sorobanServerMock.simulateTransaction.mockResolvedValue({
+      error: "HostError: Error(Contract, #10)",
+    });
+
+    await expect(
+      simulateRegisterBuilder(USER, CONTRACT_ID, "alice")
+    ).resolves.toMatchObject({
+      error:
+        "This address was removed by a moderator and cannot register until the block is lifted.",
+      returnValue: null,
+    });
+    expect(signTransactionMock).not.toHaveBeenCalled();
   });
 
   it("returns a contract simulation error for an empty name", async () => {

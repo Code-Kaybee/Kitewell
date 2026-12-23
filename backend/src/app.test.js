@@ -36,8 +36,11 @@ function stubHorizon({ account, accountError, payments, paymentsError } = {}) {
     server: {
       async loadAccount(address) {
         calls.loadAccount.push(address);
-        if (accountError) throw accountError;
-        return account;
+        const error = typeof accountError === "function"
+          ? accountError(address)
+          : accountError;
+        if (error) throw error;
+        return typeof account === "function" ? account(address) : account;
       },
       payments() {
         const builder = {
@@ -156,11 +159,11 @@ test("GET /api/network reports not_deployed when KITEWELL_CONTRACT_ID is unset",
   assert.equal(body.explorerBase, "https://explorer.test.invalid");
   assert.equal(body.sorobanRpcUrl, "https://soroban.test.invalid");
   assert.equal(body.passphrase, StellarSdk.Networks.TESTNET);
-  assert.deepEqual(body.contract, { kitewell: null, status: "not_deployed" });
+  assert.deepEqual(body.contract, { kitewell: null, status: "not_deployed", wasmHash: null });
 });
 
 test("GET /api/network reports configured when KITEWELL_CONTRACT_ID is set", async (t) => {
-  const contractId = "CDTESTCONTRACT7XQ4W7ZP4Z2YQ4ZP4Z2YQ4ZP4Z2YQ4ZP4Z2YQ4ZP4Z2";
+  const contractId = "CCWLNS5HECRJ2GM3Q6JZZDV334ZXYO6EKZLFPLQRXO6SUDAKMS4U3E3X";
   const { get } = await boot(t, {
     env: testEnv({ KITEWELL_CONTRACT_ID: contractId }),
   });
@@ -171,6 +174,7 @@ test("GET /api/network reports configured when KITEWELL_CONTRACT_ID is set", asy
   assert.deepEqual(body.contract, {
     kitewell: contractId,
     status: "configured",
+    wasmHash: null,
   });
 });
 
@@ -265,6 +269,97 @@ test("GET /api/account/:address returns 502 when Horizon fails for another reaso
   assert.equal(status, 502);
   assert.equal(body.error, "Horizon request failed");
   assert.equal(body.detail, "Horizon is temporarily unavailable");
+});
+
+test("GET /api/accounts maps and caches unique valid accounts", async (t) => {
+  const secondAddress = StellarSdk.Keypair.random().publicKey();
+  const { get, stub } = await boot(t, {
+    horizon: stubHorizon({
+      account: (address) => accountFixture({ id: address }),
+    }),
+  });
+  const addresses = `${VALID_ADDRESS}, ${secondAddress},${VALID_ADDRESS}`;
+
+  const first = await get(`/api/accounts?addresses=${encodeURIComponent(addresses)}`);
+  const second = await get(`/api/accounts?addresses=${encodeURIComponent(addresses)}`);
+
+  assert.equal(first.status, 200);
+  assert.equal(first.body.results.length, 2);
+  assert.deepEqual(stub.calls.loadAccount, [VALID_ADDRESS, secondAddress]);
+  assert.deepEqual(first.body, second.body);
+  assert.deepEqual(Object.keys(first.body.results[0]), ["address", "account", "error"]);
+  assert.deepEqual(first.body.results.map(({ address, account, error }) => ({
+    address,
+    hasAccount: account !== null,
+    error,
+  })), [
+    { address: VALID_ADDRESS, hasAccount: true, error: null },
+    { address: secondAddress, hasAccount: true, error: null },
+  ]);
+  assert.equal(first.body.results[0].account.balances[0].code, "XLM");
+  assert.equal(first.body.results[0].account.explorerUrl,
+    `https://explorer.test.invalid/account/${VALID_ADDRESS}`);
+});
+
+test("GET /api/accounts returns per-address invalid, missing, and Horizon errors", async (t) => {
+  const missingAddress = StellarSdk.Keypair.random().publicKey();
+  const failingAddress = StellarSdk.Keypair.random().publicKey();
+  const { get, stub } = await boot(t, {
+    horizon: stubHorizon({
+      account: (address) => accountFixture({ id: address }),
+      accountError: (address) => {
+        if (address === missingAddress) return horizonError(404, "Resource Missing");
+        if (address === failingAddress) return horizonError(503, "Horizon unavailable");
+        return null;
+      },
+    }),
+  });
+  const addresses = [VALID_ADDRESS, INVALID_ADDRESS, missingAddress, failingAddress];
+
+  const { status, body } = await get(
+    `/api/accounts?addresses=${encodeURIComponent(addresses.join(","))}`,
+  );
+
+  assert.equal(status, 200);
+  assert.deepEqual(stub.calls.loadAccount, [VALID_ADDRESS, missingAddress, failingAddress]);
+  assert.ok(body.results[0].account);
+  assert.equal(body.results[0].error, null);
+  assert.deepEqual(body.results[1], {
+    address: INVALID_ADDRESS,
+    account: null,
+    error: { code: "invalid_address", message: "Invalid Stellar public key" },
+  });
+  assert.deepEqual(body.results[2], {
+    address: missingAddress,
+    account: null,
+    error: {
+      code: "account_not_found",
+      message: "Account not found on Testnet. Fund with Friendbot first.",
+    },
+  });
+  assert.deepEqual(body.results[3], {
+    address: failingAddress,
+    account: null,
+    error: {
+      code: "horizon_error",
+      message: "Horizon request failed",
+    },
+  });
+});
+
+test("GET /api/accounts rejects missing and over-limit address lists", async (t) => {
+  const { get, stub } = await boot(t);
+
+  const missing = await get("/api/accounts");
+  const overLimit = await get(
+    `/api/accounts?addresses=${Array.from({ length: 21 }, () => VALID_ADDRESS).join(",")}`,
+  );
+
+  assert.equal(missing.status, 400);
+  assert.equal(missing.body.error, "Missing addresses query parameter");
+  assert.equal(overLimit.status, 400);
+  assert.match(overLimit.body.error, /At most 20 addresses/);
+  assert.deepEqual(stub.calls.loadAccount, []);
 });
 
 test("GET /api/payments/:address rejects an invalid public key", async (t) => {

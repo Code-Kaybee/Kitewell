@@ -8,14 +8,16 @@ const { loadAccount, submitTransaction, signTransaction, offersCall, offerCall }
   offerCall: vi.fn(),
 }));
 
-vi.mock("@stellar/freighter-api", () => ({
+const freighterApi = {
   getNetwork: vi.fn(async () => {
     const { getActiveNetwork } = await import("./network");
     const active = getActiveNetwork();
     return { network: active.id, networkPassphrase: active.passphrase };
   }),
   signTransaction,
-}));
+};
+const { installWalletStub } = await import("./walletTestUtils");
+installWalletStub(freighterApi);
 
 vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
   const actual = await importOriginal();

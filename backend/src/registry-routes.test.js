@@ -13,7 +13,8 @@ test.beforeEach((t) => t.mock.method(console, "log", () => {}));
 async function boot(t, rpc, configured = true) {
   const app = createApp({ rpc, env: {
     NETWORK: "TESTNET",
-    KITEWELL_CONTRACT_ID: configured ? contractId : "",
+    KITEWELL_CONTRACT_ID_TESTNET: configured ? contractId : "",
+    KITEWELL_CONTRACT_ID_FUTURENET: configured ? contractId : "",
   } });
   const server = await new Promise((resolve) => {
     const listener = app.listen(0, () => resolve(listener));

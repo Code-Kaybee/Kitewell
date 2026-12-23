@@ -77,4 +77,28 @@ describe("lookupRegisteredBuilder", () => {
   it("labels a builder whose stored name is blank as unregistered", () => {
     expect(describeBuilderLookup(REGISTERED, "   ").label).toBe("Not registered");
   });
+
+  it("shows removed by moderator with the reason for a blocked address", async () => {
+    const simulate = vi.fn(async () => noName());
+    const simulateRemoval = vi.fn(async () =>
+      StellarSdk.nativeToScVal([
+        {
+          moderator: REGISTERED,
+          reason: 2,
+          ledger: 1234,
+        },
+      ])
+    );
+
+    const result = await lookupRegisteredBuilder(
+      simulate,
+      UNREGISTERED,
+      simulateRemoval
+    );
+
+    expect(result.registered).toBe(false);
+    expect(result.blocked).toBe(true);
+    expect(result.reason).toBe(2);
+    expect(result.label).toBe("removed by moderator (reason 2)");
+  });
 });

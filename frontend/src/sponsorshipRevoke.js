@@ -1,6 +1,12 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
-import { signTransaction } from "@stellar/freighter-api";
+import { signTransactionWithWallet } from "./walletAdapter";
 import { getActiveNetwork } from "./network";
+import { rememberSignedSubmission } from "./inflightStore";
+import {
+  buildClassicTransaction,
+  loadClassicAccount,
+  submitClassicTransaction,
+} from "./classicPipeline";
 
 /**
  * Ending a sponsorship is a separate transaction, and the lab had no form for
@@ -93,27 +99,24 @@ export function buildRevokeSponsorshipTransaction({
     throw new Error("Connect a valid Freighter address first.");
   }
 
-  return new StellarSdk.TransactionBuilder(
+  return buildClassicTransaction(
     new StellarSdk.Account(sponsor, sequence),
-    {
-      fee: StellarSdk.BASE_FEE,
-      networkPassphrase: passphrase,
-    }
-  )
-    .addOperation(revokeSponsorshipOperation(row))
-    .setTimeout(timeout)
-    .build();
+    [revokeSponsorshipOperation(row)],
+    { timeout, networkPassphrase: passphrase }
+  );
 }
 
 /**
- * Sign the single revoke operation with Freighter and submit it to Horizon.
+ * Sign the single revoke operation with the active wallet adapter and submit
+ * it to Horizon. The signed envelope is verified (same hash, signed by
+ * `sponsor`) before it is submitted.
  *
  * @returns {Promise<{ hash: string, sponsoredAccount: string, entryLabel: string }>}
  */
 export async function endSponsorshipWithFreighter(
   sponsor,
   row,
-  { server, sign = signTransaction, passphrase = getActiveNetwork().passphrase } = {}
+  { server, passphrase = getActiveNetwork().passphrase } = {}
 ) {
   if (!StellarSdk.StrKey.isValidEd25519PublicKey(sponsor)) {
     throw new Error("Connect a valid Freighter address first.");
@@ -123,7 +126,10 @@ export async function endSponsorshipWithFreighter(
   if (!entry) throw new Error(UNIDENTIFIED_ENTRY_MESSAGE);
 
   const horizon = server ?? new StellarSdk.Horizon.Server(getActiveNetwork().horizonUrl);
-  const sourceAccount = await horizon.loadAccount(sponsor);
+  const networkId = getActiveNetwork().id;
+  const sourceAccount = await loadClassicAccount(sponsor, (id) => horizon.loadAccount(id), {
+    networkId,
+  });
   const transaction = buildRevokeSponsorshipTransaction({
     sponsor,
     row,
@@ -131,22 +137,22 @@ export async function endSponsorshipWithFreighter(
     passphrase,
   });
 
-  const signResult = await sign(transaction.toXDR(), {
-    networkPassphrase: passphrase,
+  const signed = await signTransactionWithWallet(transaction.toXDR(), {
     address: sponsor,
+    networkPassphrase: passphrase,
   });
-
-  if (signResult?.error || !signResult?.signedTxXdr) {
-    throw new Error(
-      signResult?.error?.message || "Signing was rejected in Freighter."
-    );
-  }
-
-  const signed = StellarSdk.TransactionBuilder.fromXDR(
-    signResult.signedTxXdr,
-    passphrase
-  );
-  const result = await horizon.submitTransaction(signed);
+  const network = getActiveNetwork();
+  rememberSignedSubmission(signed, {
+    label: "revokeSponsorship",
+    networkPassphrase: passphrase || network.passphrase,
+    networkId: network.id,
+  });
+  const result = await submitClassicTransaction({
+    signed,
+    accountId: sponsor,
+    networkId,
+    submit: (envelope) => horizon.submitTransaction(envelope),
+  });
 
   return {
     hash: result.hash,

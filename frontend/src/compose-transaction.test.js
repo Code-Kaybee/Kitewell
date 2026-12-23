@@ -12,7 +12,7 @@ const { loadAccountMock, submitTransactionMock, signTransactionMock } =
     signTransactionMock: vi.fn(),
   }));
 
-vi.mock("@stellar/freighter-api", () => ({
+const freighterApi = {
   isConnected: vi.fn(),
   setAllowed: vi.fn(),
   getAddress: vi.fn(),
@@ -22,7 +22,9 @@ vi.mock("@stellar/freighter-api", () => ({
     return { network: active.id, networkPassphrase: active.passphrase };
   }),
   signTransaction: signTransactionMock,
-}));
+};
+const { installWalletStub } = await import("./walletTestUtils");
+installWalletStub(freighterApi);
 
 vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
   const actual = await importOriginal();
@@ -33,6 +35,9 @@ vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
       Server: vi.fn(function () {
         return {
           loadAccount: loadAccountMock,
+          ledgers: () => ({
+            order: () => ({ limit: () => ({ call: async () => ({ records: [{ base_reserve_in_stroops: "5000000" }] }) }) }),
+          }),
           submitTransaction: submitTransactionMock,
         };
       }),
@@ -77,7 +82,10 @@ const dataEntry = {
 beforeEach(() => {
   setActiveNetwork("TESTNET");
   vi.clearAllMocks();
-  loadAccountMock.mockResolvedValue(new StellarSdk.Account(SOURCE, "1"));
+  loadAccountMock.mockImplementation(async id => Object.assign(new StellarSdk.Account(id, "1"), {
+    balances: [{ asset_type: "native", balance: "2000" }],
+    subentry_count: 0,
+  }));
   submitTransactionMock.mockResolvedValue({ hash: "composedhash", ledger: 12 });
   signTransactionMock.mockImplementation(async (xdr) => ({ signedTxXdr: xdr }));
 });
@@ -144,6 +152,21 @@ describe("buildComposedTransaction", () => {
 });
 
 describe("submitComposedOperations", () => {
+  it("blocks Freighter until the user explicitly overrides a projected failure", async () => {
+    loadAccountMock.mockImplementation(async id => {
+      if (id === DESTINATION) throw Object.assign(new Error("not found"), { response: { status: 404 } });
+      return Object.assign(new StellarSdk.Account(id, "1"), {
+        balances: [{ asset_type: "native", balance: "100" }],
+      });
+    });
+    const onFindings = vi.fn();
+    await expect(submitComposedOperations(SOURCE, [paymentEntry], { onFindings })).rejects.toThrow(/preflight/i);
+    expect(onFindings).toHaveBeenCalledWith([expect.objectContaining({ index: 0, code: "op_no_destination" })]);
+    expect(signTransactionMock).not.toHaveBeenCalled();
+    await submitComposedOperations(SOURCE, [paymentEntry], { allowBlockers: true });
+    expect(signTransactionMock).toHaveBeenCalledTimes(1);
+  });
+
   it("signs once and submits the whole ordered list as one transaction", async () => {
     const result = await submitComposedOperations(SOURCE, [
       paymentEntry,

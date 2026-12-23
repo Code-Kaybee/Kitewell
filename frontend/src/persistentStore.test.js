@@ -93,4 +93,17 @@ describe("versioned browser storage", () => {
     expect(store.message()).toMatch(/unavailable/);
     expect(await store.read("submitted", scope)).toHaveLength(1);
   });
+
+  it("stores validated watch lists separately for each network", async () => {
+    const store = createPersistentStore({ indexedDB: new IDBFactory(), now: () => now });
+    const watched = [{ address: account.publicKey(), label: "Treasury" }];
+    await store.writeWatchlist("TESTNET", watched);
+    expect(await store.read("watchlist", "TESTNET")).toEqual(watched);
+    expect(await store.read("watchlist", "FUTURENET")).toBeUndefined();
+    await expect(store.writeWatchlist("TESTNET", [
+      ...watched,
+      { address: account.publicKey(), label: "Duplicate" },
+    ])).rejects.toThrow("Invalid watched account list");
+    store.close();
+  });
 });

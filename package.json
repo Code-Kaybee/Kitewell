@@ -22,7 +22,7 @@
     "coverage:baseline": "node scripts/coverage-ratchet.mjs baseline coverage/baseline.json frontend/coverage/coverage-summary.json backend/coverage/coverage-summary.json coverage/contracts.json"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22.13"
   },
   "devDependencies": {
     "jsdom": "^26.1.0",

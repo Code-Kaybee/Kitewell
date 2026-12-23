@@ -22,8 +22,8 @@
   --error: #ff6b6b;
   --info: #5b9fd4;
   --radius: 14px;
-  --display: "Syne", system-ui, sans-serif;
-  --sans: "DM Sans", system-ui, sans-serif;
+  --display: "Syne Variable", system-ui, sans-serif;
+  --sans: "DM Sans Variable", system-ui, sans-serif;
 }
 
 button:focus-visible,
@@ -914,4 +914,30 @@ body {
   .spinner {
     animation: none !important;
   }
+}
+
+/* A fieldset that only groups: no frame, and it may shrink like any block. */
+.panel__fence {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+.panel__fence:disabled {
+  opacity: 0.55;
+}
+.connectivity-badge {
+  color: var(--sun);
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  padding: 2px 10px;
+}
+.offline-notice table,
+.update-prompt {
+  width: 100%;
+}
+.offline-notice td,
+.offline-notice th {
+  text-align: left;
+  padding: 2px 12px 2px 0;
 }

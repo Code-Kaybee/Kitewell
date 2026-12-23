@@ -9,8 +9,21 @@ This document outlines the security architecture, signing expectations, and vuln
 Kitewell adheres to a non-custodial, client-side cryptographic architecture designed to prevent key exposure:
 
 - **Freighter-Only Client-Side Signing:** All cryptographic transaction signing and credential authorization must occur strictly client-side via the [Freighter](https://www.freighter.app/) browser extension or compatible SEP-0007 / wallet providers.
-- **Zero Backend Secret Keys:** The backend service and API layers must never receive, request, persist, log, or forward secret keys (`S...`), seed phrases, or private key material. All transactions are constructed as unsigned XDR blobs, signed in the user's browser, and submitted directly to the Horizon / Soroban RPC network.
+- **Fee sponsor exception:** When explicitly enabled, the backend loads one funded sponsor signing seed from deployment configuration. It signs only the outer fee-bump envelope after checking the wallet-signed inner transaction, a wallet-signed session challenge, limits, quotas and live balance. The backend never asks for or signs with a user's seed. Keep the sponsor seed in a deployment secret manager, restrict service access, and rotate it if exposed. Logs and the SQLite decision ledger contain public account ids and transaction hashes, never signing material.
 - **Principle of Least Privilege:** Public keys (`G...`) are treated purely as public identifiers for querying on-chain state and account balances.
+
+The sponsor pays transaction fees only. It does not sponsor reserves or create accounts. Its configured network and Horizon root passphrase must match before startup; low balance blocks sponsorship. Quota reservations use SQLite transactions and are reconciled against Horizon after envelope expiry. Do not share one database file over a network filesystem; use one local durable volume for every process serving the sponsor route.
+### Wallet adapters
+
+All wallet access goes through one signer adapter boundary (`frontend/src/walletAdapter.js`).
+
+- **What ships:** production builds ship only the **Freighter adapter** (`frontend/src/freighterAdapter.js`), the single module that imports `@stellar/freighter-api`. Keys stay in Freighter.
+- **Checked signatures:** every envelope a wallet returns is checked before use. It must be the same transaction (hash) that was sent, carry a valid signature by the expected address, and come from a wallet on the expected network. A switched account, a changed transaction or a wrong network is refused before submission.
+- **Development adapter:** `frontend/src/memoryWalletAdapter.js` signs with in-memory keypairs. It exists for automated tests and local development against Testnet only.
+  - It throws if constructed in a production build.
+  - The app installs it only when a Vite development server runs with `VITE_KITEWELL_DEV_WALLET=memory`. That branch is compiled out of production builds.
+  - It uses a random keypair unless `VITE_KITEWELL_DEV_WALLET_SECRET` holds a throwaway Testnet secret.
+  - Never put a real or funded secret in that variable, never commit it, and never use the development adapter with real funds. Kitewell does not store secret keys for users.
 
 ---
 

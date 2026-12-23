@@ -31,6 +31,20 @@ describe("LabAdminPanel", () => {
     expect(markup).toContain(ADMIN);
     expect(markup).toContain("Connected wallet is the contract admin.");
     expect(markup).toContain("Propose admin");
+    expect(markup).toContain("Grant role");
+    expect(markup).toContain("Pause registration");
+  });
+
+  it("shows pause for a pauser and hides grant forms", () => {
+    const markup = renderPanel({
+      adminState: { admin: ADMIN, pendingAdmin: null, roles: ["Pauser"] },
+      publicKey: OTHER_WALLET,
+    });
+
+    expect(markup).toContain("Pauser");
+    expect(markup).toContain("Pause registration");
+    expect(markup).not.toContain("Grant role");
+    expect(markup).not.toContain("Propose admin");
   });
 
   it("identifies a non-admin wallet and hides admin-only actions", () => {
@@ -65,5 +79,27 @@ describe("LabAdminPanel", () => {
     expect(markup).toContain("Unset");
     expect(markup).toContain("The contract admin is unset.");
     expect(markup).not.toContain("Propose admin");
+  });
+
+  it("offers remove and lift forms to a moderator", () => {
+    const markup = renderPanel({
+      adminState: { admin: ADMIN, pendingAdmin: null, roles: ["Moderator"] },
+      publicKey: OTHER_WALLET,
+    });
+
+    expect(markup).toContain("Remove builder");
+    expect(markup).toContain("Review removal");
+    expect(markup).toContain("Lift block");
+    expect(markup).not.toContain("Grant role");
+  });
+
+  it("offers lift block to an admin without the moderator role", () => {
+    const markup = renderPanel({
+      adminState: { admin: ADMIN, pendingAdmin: null, roles: ["Admin"] },
+      publicKey: ADMIN,
+    });
+
+    expect(markup).toContain("Lift block");
+    expect(markup).not.toContain("Remove builder");
   });
 });

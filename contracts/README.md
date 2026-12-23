@@ -6,11 +6,21 @@ On-chain builder check-in for the Kitewell Testnet experience.
 
 | Method | Description |
 |--------|-------------|
-| `init(admin)` | One-time initialiser; stores the admin address |
+| `__constructor(admin)` | Runs at create; stores the admin and the minimum delay. The admin must authorise deployment |
+| `init(admin)` | Legacy claim path for contracts deployed before the constructor; returns `AlreadyInit` once an admin is stored |
 | `get_admin()` | Returns the current admin, if initialised |
-| `propose_admin(admin, new_admin)` | Current admin proposes a successor |
+| `propose_admin(admin, new_admin)` | Queues a successor proposal |
 | `accept_admin(new_admin)` | Pending admin accepts and takes over |
-| `set_paused(admin, paused)` | Admin-only pause / unpause toggle |
+| `set_paused(admin, paused)` | Pause immediately; unpause is queued |
+| `grant_role(admin, address, role)` | Queues a grant of `Admin`, `Pauser`, or `Moderator` |
+| `revoke_role(admin, address, role)` | Queues a role revoke |
+| `schedule(admin, action)` | Queues a privileged action and returns its id |
+| `execute(caller, id)` | Applies a queued action after the delay and before expiry |
+| `cancel(admin, id)` | Removes a queued action |
+| `pending_actions(start, limit)` | Page queued actions |
+| `get_min_delay()` | Current minimum delay in ledgers |
+| `has_role(address, role)` | Whether an address holds a role |
+| `list_role_members(role, start, limit)` | Page addresses that hold a role |
 | `lab_name()` | Returns `"Kitewell"` |
 | `builder_count()` | Number of unique registered builders |
 | `register(caller, name)` | Auth-gated check-in; stores nickname |
@@ -48,25 +58,42 @@ require a write to keep entries live.
 
 ## Admin transfer (two-step)
 
-`init(admin)` stores the admin once and cannot be called again. To hand control
-to a new address without a single irreversible call, use the two-step flow:
+The constructor (or the legacy `init`) stores the admin once, grants that
+address the `Admin` role, and records the default minimum delay of 720 ledgers
+(about one hour). `SetMinDelay` accepts 720 to 120960 ledgers (about one week);
+other values return `InvalidDelay` (15). Authority is
+stored per address as `Admin`, `Pauser`, or `Moderator`. Role grants, role
+revokes, admin proposals, unpausing, and delay changes take effect only after
+`schedule` / `execute`. Pausing stays immediate. `has_role` and
+`list_role_members` are permissionless reads.
+
+A shared admin guard replaces the old load-and-compare checks.
+`propose_admin` still requires an admin. `set_paused` accepts either an admin
+or a pauser. A contract deployed before roles existed still treats the
+instance `ADMIN` key as `Admin`.
+
+To hand control to a new address without a single irreversible call, use the
+two-step flow:
 
 1. **Propose.** The current admin calls
    `propose_admin(admin, new_admin)`. It requires `admin.require_auth()` and
-   checks the signer against the stored `ADMIN`; on mismatch it returns
-   `NotAdmin` (3). On success `new_admin` is recorded as *pending* and the
-   current admin keeps full control. Proposing again simply overwrites the
-   pending address.
+   checks that the signer holds `Admin`; on mismatch it returns
+   `NotAdmin` (3). On success the proposal is queued. After the delay,
+   `execute` records `new_admin` as *pending* and the current admin keeps
+   full control. A later executed proposal overwrites the pending address.
 2. **Accept.** The pending address calls `accept_admin(new_admin)`. It requires
    `new_admin.require_auth()` and must match the pending address; a different
    signer returns `NotAdmin` (3). If nothing is pending it returns the new
-   `NoPendingAdmin` (5). On success `new_admin` becomes the live `ADMIN` and the
-   pending slot is cleared.
+   `NoPendingAdmin` (5). On success `new_admin` becomes the live `ADMIN`, the
+   `Admin` role moves to the successor, the previous admin loses that role,
+   and the pending slot is cleared.
 
 Because control only moves on the second step, a typo in the proposed address
 leaves the current admin in charge, and the old admin loses admin-only rights
-(such as `set_paused`) the moment the transfer completes. `get_admin()` reads
-the current admin (or `None` before `init`). Multisig admins and timelocks are
+(such as `grant_role`) the moment the transfer completes. The last admin
+cannot revoke its own `Admin` role (`LastAdmin`, 9). `get_admin()` reads the
+current admin (or `None` before `init`). Role writes extend persistent TTL;
+an expired pauser entry does not keep pause rights. Multisig admins are
 out of scope.
 
 ## Events
@@ -80,6 +107,11 @@ only on success: a call that returns an error (`EmptyName`, `Paused`,
 |-------|--------|------|--------------|
 | `register` | `("register", caller)` | `(name, is_new)` | every successful `register` |
 | `paused` | `("paused",)` | `paused` (`bool`) | every successful `set_paused` |
+| `role_granted` | `("role_granted", address)` | `Role` | every successful role grant |
+| `role_revoked` | `("role_revoked", address)` | `Role` | every successful role revoke |
+| `scheduled` | `("scheduled", id)` | proposer | every successful `schedule` |
+| `executed` | `("executed", id)` | caller | every successful `execute` |
+| `cancelled` | `("cancelled", id)` | admin | every successful `cancel` |
 
 **`register`** — topics `[Symbol("register"), Address(caller)]`, data
 `[String(name), Bool(is_new)]` (a two-element vector in this order). `caller`
@@ -123,43 +155,55 @@ With the [Stellar CLI](https://developers.stellar.org/docs/tools/cli):
 stellar contract deploy \
   --wasm target/wasm32v1-none/release/kitewell.wasm \
   --source-account <IDENTITY> \
-  --network testnet
+  --network testnet \
+  -- \
+  --admin <ADMIN_ADDRESS>
 ```
 
-Set the contract id on the backend:
+The constructor argument is the admin. Creation fails as a whole if the admin
+does not authorise the deploy, so there is no window in which anyone can call
+`init` and take a freshly created id.
+
+Set the contract id on the backend (`_FUTURENET` for Futurenet):
 
 ```bash
-export KITEWELL_CONTRACT_ID=C...
+export KITEWELL_CONTRACT_ID_TESTNET=C...
 ```
 
 ### Deploy from the Lab tab (no backend id)
 
-When `KITEWELL_CONTRACT_ID` is unset, the frontend Lab tab can deploy this same
+When the backend has no id for the network, the frontend Lab tab can deploy this same
 contract without leaving the browser:
 
 1. Build the Wasm locally: `npm run build:contracts` (or `stellar contract build
    --manifest-path contracts/kitewell/Cargo.toml`). The file is
    `contracts/target/wasm32v1-none/release/kitewell.wasm`.
 2. Start the backend, connect Freighter on Testnet, and open the **Lab** tab.
-3. Choose the Wasm file under **Deploy from Wasm** and click **Install & init**.
-   Three Freighter signatures are requested in order: upload Wasm, create
-   contract, then `init(admin)` with the connected account as admin. `init` is
-   called once; the contract itself rejects a second call.
+3. Choose the Wasm file under **Deploy from Wasm** and click **Deploy contract**.
+   Two Freighter signatures are requested in order: upload Wasm, then create
+   the contract with the connected account as the constructor admin. There is
+   no separate `init` transaction.
 4. The new contract id is shown, copied to the clipboard when available, and
-   used for Lab reads and `register` for the rest of the session. Deploying
-   again in the same session asks for confirmation and keeps every earlier id
-   visible.
+   used for the whole Lab. This browser keeps it, with the create transaction
+   and ledger, until you remove it. Deploying again asks for confirmation and
+   keeps every earlier id visible.
 
-The panel never writes backend environment variables. To make the id survive a
-reload, set it yourself:
+The panel never writes backend environment variables. To use the id in
+every browser, set it yourself:
 
 ```bash
-export KITEWELL_CONTRACT_ID=C...   # the id shown in the Lab tab
+export KITEWELL_CONTRACT_ID_TESTNET=C...   # the id shown in the Lab tab
 ```
 
-A failed install shows no contract id. If install succeeds but `init` fails,
-the panel reports the installed id with the failure so it can be inspected;
-it is not activated for Lab reads.
+A failed deploy shows no contract id. Creation either stores the constructor
+admin or fails as a whole.
+
+`init` remains only so a contract deployed before this change, and never
+initialised, can still be claimed after an upgrade (constructors do not run on
+upgrade). Once the constructor has stored an admin, `init` always returns
+`AlreadyInit`. If the backend is configured with such a pre-constructor id
+that still has no admin, the Lab warns that anyone can claim it and does not
+initialise it silently.
 
 ## Register from the Lab tab
 
@@ -168,7 +212,7 @@ After deploy, the frontend Lab tab reads `lab_name()`, `builder_count()`, and
 `register(caller, name)` invoke:
 
 1. Start the backend (`npm run dev:backend`) so `/api/network` serves
-   `KITEWELL_CONTRACT_ID`, then open the Lab tab.
+   the contract id, then open the Lab tab.
 2. Enter a builder name (≤ 64 chars) and hit **Sign & register**. Freighter
    pops up to sign the assembled Soroban transaction.
 3. The UI polls for on-chain confirmation, then refreshes `builder_count` and

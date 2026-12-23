@@ -137,6 +137,46 @@ describe("mapKitewellEvents", () => {
     expect(mapKitewellEvents([pausedEvent(CONTRACT_ID, "evt-unpaused", false)], CONTRACT_ID))
       .toMatchObject([{ type: "paused", functionName: "set_paused", paused: false, ledger: 1235 }]);
   });
+
+  it("maps moderate_remove and lift_block events", () => {
+    const removed = {
+      id: "evt-removed",
+      ledger: 1400,
+      contractId: new StellarSdk.Contract(CONTRACT_ID),
+      topic: [
+        StellarSdk.xdr.ScVal.scvSymbol("moderate_remove"),
+        StellarSdk.nativeToScVal(CALLER, { type: "address" }),
+      ],
+      value: StellarSdk.nativeToScVal(2, { type: "u32" }),
+    };
+    const lifted = {
+      id: "evt-lifted",
+      ledger: 1401,
+      contractId: new StellarSdk.Contract(CONTRACT_ID),
+      topic: [
+        StellarSdk.xdr.ScVal.scvSymbol("lift_block"),
+        StellarSdk.nativeToScVal(CALLER, { type: "address" }),
+      ],
+      value: StellarSdk.nativeToScVal(2, { type: "u32" }),
+    };
+
+    expect(mapKitewellEvents([removed, lifted], CONTRACT_ID)).toMatchObject([
+      {
+        id: "evt-removed",
+        type: "moderate_remove",
+        functionName: "moderate_remove",
+        address: CALLER,
+        reason: 2,
+      },
+      {
+        id: "evt-lifted",
+        type: "lift_block",
+        functionName: "lift_block",
+        address: CALLER,
+        reason: 2,
+      },
+    ]);
+  });
 });
 
 describe("readKitewellEvents", () => {

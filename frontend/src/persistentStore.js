@@ -7,6 +7,8 @@ const MAX_FILE_BYTES = 1_000_000;
 const MAX_ROWS = 500;
 const MAX_LOG_ROWS = 50;
 const MAX_LOG_AGE_MS = 30 * 24 * 60 * 60_000;
+const MAX_SNAPSHOTS = 5;
+const MAX_SNAPSHOT_BALANCES = 100;
 const NETWORK_IDS = new Set(["TESTNET", "FUTURENET", "CUSTOM"]);
 const legacyKeys = {
   network: "kitewell.network",
@@ -17,7 +19,8 @@ const legacyKeys = {
   hideZeroAssets: "kitewell.hideZeroCreditAssets",
 };
 
-const known = new Set([...Object.keys(legacyKeys), "submitted", "failed"]);
+const keyed = new Set(["submitted", "failed", "accountSnapshot"]);
+const known = new Set([...Object.keys(legacyKeys), ...keyed, "contracts", "watchlist"]);
 const sizeOf = (value) => new TextEncoder().encode(JSON.stringify(value)).length;
 const asset = (value) => /^(XLM|[A-Za-z0-9]{1,12}:G[A-Z2-7]{55})$/.test(value);
 const publicAddress = (value) => StrKey.isValidEd25519PublicKey(value) || StrKey.isValidMed25519PublicKey(value);
@@ -57,6 +60,36 @@ function validLog(input, collection, now) {
   });
 }
 
+/**
+ * The last balances seen for one account on one network, kept so the Lab can
+ * show them read-only while offline. Only public data: no sequence number,
+ * signers or anything that could be replayed.
+ */
+function validSnapshot(value, now) {
+  const savedAt = Date.parse(value?.savedAt);
+  if (!Number.isFinite(savedAt) || savedAt > now + 60_000 || !Array.isArray(value?.balances) ||
+    value.balances.length > MAX_SNAPSHOT_BALANCES) throw new Error("Invalid account snapshot.");
+  const balances = value.balances.map((row) => {
+    const issuer = row?.issuer ?? null;
+    if (!/^[A-Za-z0-9]{1,12}$/.test(row?.code) || !/^\d{1,19}(\.\d{1,7})?$/.test(row?.balance) ||
+      (issuer !== null && !StrKey.isValidEd25519PublicKey(issuer))) throw new Error("Invalid account snapshot balance.");
+    return { code: row.code, issuer, balance: row.balance };
+  });
+  return { savedAt: new Date(savedAt).toISOString(), balances };
+}
+
+function validContracts(input) {
+  if (!Array.isArray(input) || input.length > MAX_LOG_ROWS) throw new Error("Invalid deployed contracts.");
+  return input.map((row) => {
+    if (!validText(row?.passphrase, 120) || !row.passphrase.trim() || !StrKey.isValidContract(row.contractId) ||
+      typeof row.hash !== "string" || !/^[a-f\d]{64}$/i.test(row.hash) ||
+      (row.ledger !== null && !(Number.isSafeInteger(row.ledger) && row.ledger > 0))) {
+      throw new Error("Invalid deployed contract entry.");
+    }
+    return { passphrase: row.passphrase, contractId: row.contractId, hash: row.hash.toLowerCase(), ledger: row.ledger };
+  });
+}
+
 /** Validate and pick only documented fields before any persistent write. */
 function normalize(collection, value, now) {
   const serialized = JSON.stringify(value) ?? "";
@@ -66,6 +99,19 @@ function normalize(collection, value, now) {
   }
   if (collection === "network" && NETWORK_IDS.has(value)) return value;
   if (collection === "hideZeroAssets" && typeof value === "boolean") return value;
+  if (collection === "watchlist" && Array.isArray(value) && value.length <= 20) {
+    const addresses = new Set();
+    return value.map((entry) => {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry) ||
+          !publicAddress(entry.address) || !validText(entry.label, 80) ||
+          Object.keys(entry).some((key) => key !== "address" && key !== "label") ||
+          addresses.has(entry.address)) {
+        throw new Error("Invalid watched account list.");
+      }
+      addresses.add(entry.address);
+      return { address: entry.address, label: entry.label.trim() };
+    });
+  }
   if (collection === "fee" && ["mode", "p10", "p99", "custom"].includes(value?.source) &&
     typeof value?.stroops === "string" && /^[0-9]{1,19}$/.test(value.stroops) &&
     BigInt(value.stroops) > 0n && BigInt(value.stroops) <= (1n << 63n) - 1n) {
@@ -88,15 +134,21 @@ function normalize(collection, value, now) {
     return { destination, ...(value.assetKey ? { assetKey: value.assetKey } : {}) };
   }
   if (collection === "submitted" || collection === "failed") return validLog(value, collection, now);
+  if (collection === "accountSnapshot") return validSnapshot(value, now);
+  if (collection === "contracts") return validContracts(value);
   throw new Error("Invalid or sensitive browser settings.");
 }
 
 function identity(collection, key = "") {
   if (!known.has(collection)) throw new Error("Unknown storage collection.");
-  if (collection === "submitted" || collection === "failed") {
+  if (keyed.has(collection)) {
     const [network, address, ...extra] = key.split(":");
     if (!NETWORK_IDS.has(network) || !StrKey.isValidEd25519PublicKey(address) || extra.length) {
       throw new Error("Invalid history account or network.");
+    }
+  } else if (collection === "watchlist") {
+    if (!NETWORK_IDS.has(key) && !(typeof key === "string" && key.startsWith("CUSTOM:") && key.length <= 2048)) {
+      throw new Error("Invalid watch list network.");
     }
   } else if (key) throw new Error("Settings do not belong to a wallet.");
   return `${collection}:${key}`;
@@ -113,7 +165,8 @@ function parseRow(row, now) {
   if (row.version !== 0 && row.version !== VERSION) throw new Error("This browser storage version is unsupported.");
   const id = identity(row.collection, row.key);
   const value = normalize(row.collection, row.value, now);
-  if (Array.isArray(value) && value.some(item => item.network !== row.key.split(":")[0])) {
+  if ((row.collection === "submitted" || row.collection === "failed") &&
+      Array.isArray(value) && value.some(item => item.network !== row.key.split(":")[0])) {
     throw new Error("History belongs to a different network.");
   }
   return { id, version: VERSION, collection: row.collection, key: row.key ?? "", value };
@@ -294,6 +347,19 @@ export function createPersistentStore({ indexedDB, legacy, channel, now = Date.n
     }
   }
 
+  /** Keys (`NETWORK:ADDRESS`) stored for a keyed collection. */
+  function keys(collection) {
+    return [...cache.values()].filter(row => row.collection === collection).map(row => row.key);
+  }
+
+  /** Saves the latest snapshot of one account and drops all but the newest few. */
+  async function saveSnapshot(key, value) {
+    await update("accountSnapshot", key, () => value);
+    const rows = [...cache.values()].filter(row => row.collection === "accountSnapshot")
+      .sort((a, b) => Date.parse(b.value.savedAt) - Date.parse(a.value.savedAt));
+    for (const row of rows.slice(MAX_SNAPSHOTS)) await update("accountSnapshot", row.key, () => undefined);
+  }
+
   async function append(collection, key, entry) {
     return update(collection, key, (raw) => {
       const entries = raw ?? [];
@@ -346,8 +412,13 @@ export function createPersistentStore({ indexedDB, legacy, channel, now = Date.n
     });
   }
 
+  function writeWatchlist(network, entries) {
+    return update("watchlist", network, () => entries);
+  }
+
   return {
-    open, snapshot, writeSetting, append, summary, previewImport, importFile, clear,
+    open, snapshot, writeSetting, append, keys, saveSnapshot, summary, previewImport, importFile, clear,
+    writeWatchlist,
     read: async (...args) => { await open(); return snapshot(...args); },
     exportFile: () => JSON.stringify({ format: "kitewell-browser", version: VERSION, rows: [...cache.values()] }, null, 2),
     message: () => message,

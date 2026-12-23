@@ -1,5 +1,45 @@
+function diagnosticText(value) {
+  if (value == null) return "—";
+  if (typeof value === "string") return value;
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
 export default function TransactionFailureNotice({ failure }) {
   if (!failure) return null;
+
+  if (failure.soroban) {
+    const decoded = failure.soroban;
+    const diagnostics = decoded.diagnostics ?? [];
+    return (
+      <section className="info-box info-box--warning" role="alert">
+        <span className="eyebrow">Transaction failed</span>
+        <p>{decoded.message}</p>
+        {decoded.contractId && (
+          <p>
+            Contract <code>{decoded.contractId}</code>
+            {decoded.functionName ? ` · ${decoded.functionName}` : ""}
+          </p>
+        )}
+        {diagnostics.length > 0 && (
+          <details>
+            <summary>details</summary>
+            <ul className="transaction-failure__operations">
+              {diagnostics.map((row, index) => (
+                <li key={`${row.contractId || "event"}-${index}`}>
+                  {row.contractId || "host"} · {diagnosticText(row.topics)} ·{" "}
+                  {diagnosticText(row.data)}
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
+      </section>
+    );
+  }
 
   const operations = failure.operations ?? [];
 

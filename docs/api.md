@@ -2,6 +2,62 @@
 
 Base URL: `http://localhost:8787` (default).
 
+## Fee-bump sponsorship
+
+The optional sponsor is enabled only with `SPONSOR_SEED` and a valid `KITEWELL_CONTRACT_ID`. The server requires Node.js 22.13+ for its SQLite decision ledger. At startup it checks that Horizon reports the configured network passphrase and that its funded sponsor account can be read. The seed is never returned or logged. See `backend/.env.example` for policy ceilings and quota settings.
+
+1. `GET /api/sponsor/challenge/:subject` returns `{ id, xdr }`. The connected wallet signs this short-lived, non-submittable challenge envelope with the selected network passphrase.
+2. `POST /api/sponsor/session` with `{ "id": "…", "xdr": "signed challenge XDR" }` returns a 15-minute bearer token bound to that wallet address. A challenge is single-use.
+3. `POST /api/sponsor/fee-bump` with header `Authorization: Bearer <token>` and JSON `{ "innerXdr": "fully signed inner envelope", "network": "TESTNET", "submit": true }` returns `{ "requestId": "…", "xdr": "signed fee-bump envelope", "hash": "…", "fee": "stroops", "submitted": true }`. Contract invokes are submitted through Soroban RPC and return `pending: true` until ledger confirmation; classic operations use Horizon submission. With `submit: false`, the client receives the signed outer envelope for its own submission.
+
+Each refusal includes `{ "error": "plain-language reason", "rule": "policy rule", "requestId": "…" }`. The service checks the inner source and signature against the session, current account sequence and signer threshold, operation allowlist, sponsor isolation, fees, short time bounds, live balance and atomic per-account/global count and stroop quotas before signing. Default classic operations are `payment`, `changeTrust`, `manageData` and `bumpSequence`; a Soroban invoke is limited to `register` on `KITEWELL_CONTRACT_ID` with the caller equal to the session account. Account merge and reserve sponsorship are unavailable. Rejected or expired reservations are released; applied submissions count against quota. A request and its policy decision are recorded durably by id and inner hash. A signed-only envelope holds quota until expiry and Horizon reconciliation.
+
+`GET /api/sponsor/readiness` reports the public sponsor address, native balance in stroops and low-balance threshold, or a `503` reason. Existing `/health` remains a liveness check. The sponsor routes also use the API's per-IP rate limit. Sessions are in memory and end on server restart; the quota/audit ledger is durable. A deployment with multiple instances must share one local SQLite volume and use sticky routing for sessions.
+
+The Lab can request sponsorship for a signed inner envelope or for a prepared `register` invoke. A refusal leaves the self-pay route available. Sponsor signatures pay fees only; the user's wallet must still sign the inner transaction.
+
+---
+
+## GET /api/registry/events
+
+Indexed Kitewell contract events in ledger order.
+
+Query: `cursor`, `limit`, `kind`, `address`.
+
+**Success — 200**
+
+```json
+{
+  "records": [],
+  "nextCursor": null
+}
+```
+
+---
+
+## Rate limiting
+
+Every `/api` route is limited per client by a token bucket: it holds the group's
+budget and refills evenly over `RATE_LIMIT_WINDOW_MS`. `/health` is not limited.
+
+| Group | Routes | Default per minute |
+|-------|--------|--------------------|
+| `upstream` | `/api/network`, `/api/registry`, `/api/account`, `/api/payments` | 60 |
+| `streams` | `/api/stream` | 20 |
+| `writes` | anything that is not `GET`, `HEAD` or `OPTIONS` | 20 |
+| `cheap` | everything else | 120 |
+
+- `RateLimit-Limit`: the group's budget.
+- `RateLimit-Remaining`: requests that can be made right now.
+- `RateLimit-Reset`: seconds until the bucket is full again.
+- `Retry-After`: seconds until the next request is allowed, on a `429` only.
+
+A `429` body is `{ "error": "Too many requests", "retryAfterMs": 1000 }`. A group
+with a budget of `0` answers `403` with `{ "error": "This route is disabled" }`.
+
+Clients are told apart by address. IPv6 clients are grouped by prefix.
+`X-Forwarded-For` counts only when `TRUST_PROXY` names the proxy that sent it.
+
 ---
 
 ## GET /health
@@ -25,6 +81,10 @@ Liveness check.
 
 Returns network configuration and contract status.
 
+`?network=TESTNET|FUTURENET` or the `x-kitewell-network` header selects the
+network. Without either, the response describes the server's own `NETWORK`. An
+unsupported value is a 400.
+
 **Success — 200**
 
 ```json
@@ -37,13 +97,20 @@ Returns network configuration and contract status.
   "passphrase": "Test SDF Network ; September 2015",
   "contract": {
     "kitewell": null,
-    "status": "not_deployed"
+    "status": "not_deployed",
+    "wasmHash": null
   }
 }
 ```
 
-When `KITEWELL_CONTRACT_ID` is set, the backend checks its instance ledger key
-on the configured network. `contract.status` is `"configured"` for a live
+`contract.kitewell` comes from `KITEWELL_CONTRACT_ID_TESTNET` or
+`KITEWELL_CONTRACT_ID_FUTURENET`. `KITEWELL_CONTRACT_ID` sets it for the
+server's `NETWORK` only, and the variable that names the network wins when both
+are set. `contract.wasmHash` is the hex hash of the installed Wasm, or `null`
+when it could not be read.
+
+When an id is set, the backend checks its instance ledger key
+on that network. `contract.status` is `"configured"` for a live
 instance, `"not_found"` if that contract is absent, or `"archived"` if a
 simulation reports that the instance must be restored. It is `"not_deployed"`
 when the id is unset. An RPC outage leaves the status at `"configured"` and

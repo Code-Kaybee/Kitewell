@@ -7,7 +7,7 @@ use soroban_sdk::{testutils::Address as _, Address, Env, String};
 fn two_different_builders_both_count() {
     let env = Env::default();
     env.mock_all_auths();
-    let contract_id = env.register(Kitewell, ());
+    let contract_id = env.register(Kitewell, (Address::generate(&env),));
     let client = KitewellClient::new(&env, &contract_id);
     let first = Address::generate(&env);
     let second = Address::generate(&env);
