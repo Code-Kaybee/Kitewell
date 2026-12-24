@@ -14,6 +14,7 @@ import { securityHeaders } from "./securityHeaders.js";
 import { resolveContractIds } from "./contractIds.js";
 import { createSorobanRpcClient, readContractInstance } from "./sorobanRpc.js";
 import { listRegistryEvents } from "./indexer.js";
+import { createMultisigProposalService } from "./multisigProposals.js";
 
 const BUILDER_PAGE_MAX = 50;
 const ACCOUNT_BATCH_MAX = 20;
@@ -118,22 +119,8 @@ export function createApp({
     return serversByNetwork.get(network);
   }
 
-  /**
-   * Resolve `?network=` (or the `x-kitewell-network` header) for a read.
-   * Sends a 400 and returns `null` for an unsupported value so every route
-   * rejects unknown networks the same way.
-   */
-  function requestNetwork(req, res, requested = req.query.network ?? req.get("x-kitewell-network")) {
-    let config;
-    try {
-      config = resolveRequestNetwork(requested);
-    } catch (err) {
-      res.status(400).json({ error: err.message });
-      return null;
-    }
-
-    // The configured network keeps its env URL overrides; any other network
-    // uses its own preset URLs.
+  function networkConfigFor(requested) {
+    const config = resolveRequestNetwork(requested);
     const isConfigured = config.network === NETWORK;
     return {
       ...config,
@@ -142,6 +129,37 @@ export function createApp({
       explorerBase: isConfigured ? EXPLORER_BASE : config.explorerBase,
       sorobanRpcUrl: isConfigured ? SOROBAN_RPC_URL : config.sorobanRpcUrl,
     };
+  }
+
+  function requestNetworkInput(req, res) {
+    try {
+      const query = req?.query;
+      const selected = query?.network ?? req?.get?.("x-kitewell-network");
+      return { ok: true, value: selected };
+    } catch {
+      res.status(400).json({ error: "Could not read the request network." });
+      return { ok: false, value: undefined };
+    }
+  }
+
+  /**
+   * Resolve `?network=` (or the `x-kitewell-network` header) for a read.
+   * Sends a 400 and returns `null` for an unsupported value so every route
+   * rejects unknown networks the same way. Query/header access is guarded
+   * because Express 5 exposes `req.query` through a getter.
+   */
+  function requestNetwork(req, res, requested) {
+    if (arguments.length < 3) {
+      const selection = requestNetworkInput(req, res);
+      if (!selection.ok) return null;
+      requested = selection.value;
+    }
+    try {
+      return networkConfigFor(requested);
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+      return null;
+    }
   }
 
   const app = express();
@@ -153,6 +171,15 @@ export function createApp({
   }) : null;
   app.locals.sponsorService = sponsorService;
   app.locals.store = store;
+  const multisigProposals = store
+    ? createMultisigProposalService({
+        store,
+        serverFor,
+        resolveNetwork: networkConfigFor,
+      })
+    : null;
+  app.locals.multisigProposals = multisigProposals;
+  app.locals.closeMultisigProposals = () => multisigProposals?.close();
   const readCache = new Map();
   const cacheVersion = new Map();
   const cacheKey = (network, address, route) => `${network}:${address}:${route}`;
@@ -280,10 +307,154 @@ export function createApp({
     }
   });
 
+  function multisigError(res, error) {
+    const status = Number.isInteger(error?.status)
+      ? error.status
+      : error?.response
+        ? 502
+        : 400;
+    return res.status(status).json({
+      error: status === 502
+        ? "Multisig proposal service is unavailable."
+        : error?.message || "Multisig proposal request failed.",
+    });
+  }
+
+  function multisigAuthorization(req) {
+    const authorization = typeof req?.get === "function"
+      ? req.get("authorization")
+      : req?.headers?.authorization;
+    return multisigProposals.authenticate(authorization);
+  }
+
+  app.post("/api/multisig/auth/challenge", (req, res) => {
+    if (!multisigProposals) {
+      return res.status(503).json({ error: "Multisig proposal store is not available." });
+    }
+    const selection = requestNetworkInput(req, res);
+    if (!selection.ok) return;
+    try {
+      const network = req.body?.network ?? selection.value ?? NETWORK;
+      res.json(multisigProposals.challenge(req.body?.account, network));
+    } catch (error) {
+      multisigError(res, error);
+    }
+  });
+
+  app.post("/api/multisig/auth/session", (req, res) => {
+    if (!multisigProposals) {
+      return res.status(503).json({ error: "Multisig proposal store is not available." });
+    }
+    try {
+      res.json(multisigProposals.openSession(req.body?.id, req.body?.xdr));
+    } catch (error) {
+      multisigError(res, error);
+    }
+  });
+
+  app.get("/api/multisig/proposals", async (req, res) => {
+    if (!multisigProposals) {
+      return res.status(503).json({ error: "Multisig proposal store is not available." });
+    }
+    try {
+      const session = multisigAuthorization(req);
+      res.json(await multisigProposals.list(session));
+    } catch (error) {
+      multisigError(res, error);
+    }
+  });
+
+  app.post("/api/multisig/proposals", async (req, res) => {
+    if (!multisigProposals) {
+      return res.status(503).json({ error: "Multisig proposal store is not available." });
+    }
+    try {
+      const session = multisigAuthorization(req);
+      if (req.body?.network != null && req.body.network !== session.network) {
+        return res.status(400).json({ error: "Proposal network must match the authenticated session." });
+      }
+      const proposal = await multisigProposals.create({
+        ...session,
+        xdr: req.body?.xdr,
+        description: req.body?.description,
+      });
+      res.status(201).json(proposal);
+    } catch (error) {
+      multisigError(res, error);
+    }
+  });
+
+  app.get("/api/multisig/proposals/:id", async (req, res) => {
+    if (!multisigProposals) {
+      return res.status(503).json({ error: "Multisig proposal store is not available." });
+    }
+    try {
+      const proposal = await multisigProposals.get({
+        ...multisigAuthorization(req),
+        id: req.params.id,
+      });
+      if (!proposal) return res.status(404).json({ error: "Proposal not found." });
+      res.json(proposal);
+    } catch (error) {
+      multisigError(res, error);
+    }
+  });
+
+  app.delete("/api/multisig/proposals/:id", async (req, res) => {
+    if (!multisigProposals) {
+      return res.status(503).json({ error: "Multisig proposal store is not available." });
+    }
+    try {
+      const removed = await multisigProposals.remove({
+        ...multisigAuthorization(req),
+        id: req.params.id,
+      });
+      if (!removed) return res.status(404).json({ error: "Proposal not found." });
+      res.status(204).end();
+    } catch (error) {
+      multisigError(res, error);
+    }
+  });
+
+  app.post("/api/multisig/proposals/:id/signatures", async (req, res) => {
+    if (!multisigProposals) {
+      return res.status(503).json({ error: "Multisig proposal store is not available." });
+    }
+    try {
+      const proposal = await multisigProposals.addSignatures({
+        ...multisigAuthorization(req),
+        id: req.params.id,
+        xdr: req.body?.xdr,
+        signature: req.body?.signature,
+      });
+      if (!proposal) return res.status(404).json({ error: "Proposal not found." });
+      res.json(proposal);
+    } catch (error) {
+      multisigError(res, error);
+    }
+  });
+
+  app.post("/api/multisig/proposals/:id/submit", async (req, res) => {
+    if (!multisigProposals) {
+      return res.status(503).json({ error: "Multisig proposal store is not available." });
+    }
+    try {
+      const proposal = await multisigProposals.submit({
+        ...multisigAuthorization(req),
+        id: req.params.id,
+      });
+      if (!proposal) return res.status(404).json({ error: "Proposal not found." });
+      res.json(proposal);
+    } catch (error) {
+      multisigError(res, error);
+    }
+  });
+
   app.get("/api/network", async (req, res) => {
     // Without a selection this describes the server's own network.
-    const selected = req.query.network ?? req.get("x-kitewell-network");
-    const network = requestNetwork(req, res, selected ?? NETWORK);
+    const selection = requestNetworkInput(req, res);
+    if (!selection.ok) return;
+    const network = requestNetwork(req, res, selection.value ?? NETWORK);
     if (!network) return;
     const contractId = contractIds[network.network];
     let instance = { status: contractId ? "configured" : "not_deployed", wasmHash: null };
