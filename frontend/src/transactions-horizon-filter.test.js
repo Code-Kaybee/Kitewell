@@ -84,6 +84,8 @@ describe("Horizon transaction history filter", () => {
           fee_charged: null,
           operation_count: null,
           fee_bumped: false,
+          outer_hash: null,
+          inner_hash: null,
           source_account: null,
           fee_account: null,
         },

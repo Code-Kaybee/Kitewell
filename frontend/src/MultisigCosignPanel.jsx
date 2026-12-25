@@ -5,8 +5,8 @@ import {
   submitMultisigEnvelope,
 } from "./multisigEnvelope";
 
-/** Paste a multi-sig envelope, co-sign it with Freighter, submit at medium threshold. */
-export default function MultisigCosignPanel({ publicKey, onToast }) {
+/** Paste a multi-sig envelope, co-sign it with the connected wallet, submit at medium threshold. */
+export default function MultisigCosignPanel({ publicKey, onToast, walletName = "Freighter" }) {
   const [xdr, setXdr] = useState("");
   const [summary, setSummary] = useState(null);
   const [busy, setBusy] = useState("");
@@ -139,7 +139,7 @@ export default function MultisigCosignPanel({ publicKey, onToast }) {
                 })
               }
             >
-              {busy === "sign" ? "Signing in Freighter…" : "Add my signature"}
+              {busy === "sign" ? `Signing in ${walletName}…` : "Add my signature"}
             </button>
             <button
               type="button"

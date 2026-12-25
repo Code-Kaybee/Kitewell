@@ -8,7 +8,7 @@ The Stellar network supports two types of path payments:
 - **Strict Send** — Fix the amount sent (`sendAmount`), set a minimum received (`destMin`)
 - **Strict Receive** — Fix the amount received (`destAmount`), set a maximum sent (`sendMax`)
 
-This module transforms a path-payment form state object into the exact payload shape required by the Stellar SDK's `Operation.pathPaymentStrictSend` or `Operation.pathPaymentStrictReceive`, without any network calls.
+This module transforms a path-payment form state object into the exact payload shape required by the Stellar SDK's `Operation.pathPaymentStrictSend` or `Operation.pathPaymentStrictReceive`, without any network calls. The Path tab also uses it to bind a selected Horizon route to a conservative, integer-stroop slippage bound.
 
 ## Installation
 
@@ -177,6 +177,21 @@ const result = validatePathPaymentForm({
 // => { valid: false, errors: ["Minimum received (destMin) is required for strict send."] }
 ```
 
+### Quote-bound helpers
+
+The same module exports helpers used by the Path tab:
+
+- `pathPaymentBoundFromQuote({ mode, sourceAmount, destinationAmount, toleranceBps })` computes `destMin` for strict-send or `sendMax` for strict-receive. It uses integer stroops, rounds the maximum sent up, and rejects a strict-send bound that rounds to zero.
+- `isPathQuoteFresh(quote, now, maxAgeMs)` checks the quote timestamp. The tab uses a 30-second freshness window.
+- `isPathQuoteWithinBound(mode, quote, bound)` checks whether a fresh route still satisfies the previously accepted bound.
+- `comparePathQuotes(left, right, mode)` ranks routes by effective rate and then by intermediate-hop count.
+
+Quotes returned by `fetchPathQuote` include `fetchedAt` and `ledger`; callers can pass an `AbortSignal` to discard superseded requests. The Path tab refreshes the selected route immediately before signing. If it has moved outside the accepted bound, the user must confirm the new quote; the form is preserved when a path-related submission fails so it can be re-quoted.
+
+Path-payment transactions use a short 60-second time bound by default. Manual edits to the bound or route detach the form from the selected quote, and the edited bound is treated as an explicit override.
+
+The pre-sign flow also checks whether the destination account exists and can receive the destination asset. These checks improve error reporting but do not replace Stellar's on-chain validation.
+
 ## Design Notes
 
 - **Pure functions** — No side effects, no network calls, no global state
@@ -197,22 +212,15 @@ cd frontend
 npm test
 ```
 
-Test files (one behavior per file):
+Related test files:
 
 | File | Covers |
 |------|--------|
-| `path-payment-quote-strict-send.test.js` | Strict send happy path (native/credit assets, path hops, amount normalization) |
-| `path-payment-quote-strict-receive.test.js` | Strict receive happy path |
-| `path-payment-quote-missing-form.test.js` | Missing/invalid formState object |
-| `path-payment-quote-missing-fields.test.js` | Missing required fields (mode, assets, amount, destination) |
-| `path-payment-quote-missing-bounds.test.js` | Missing `destMin` (strictSend) or `sendMax` (strictReceive) |
-| `path-payment-quote-invalid-assets.test.js` | Invalid asset descriptors (missing code, bad issuer, long code) |
-| `path-payment-quote-boundary.test.js` | Boundary values (1 stroop, max code length, empty path, u64 max) |
-| `path-payment-quote-validate.test.js` | `validatePathPaymentForm` valid/invalid cases |
-| `path-payment-quote-whitespace.test.js` | Whitespace trimming, asset code uppercasing |
-| `path-payment-quote-error-cases.test.js` | Edge cases (zero amounts, user errors, malformed paths) |
-| `path-payment-quote-mode-edge.test.js` | Mode case sensitivity, whitespace |
-| `path-payment-quote-path-edges.test.js` | Path parsing (multiple hops, trailing/leading commas, SDK Asset types) |
+| `pathPaymentQuote.test.js` | Integer bounds, freshness, route comparisons, and within-bound checks |
+| `paths.test.js` | Horizon quote requests, metadata, cancellation, and path formatting |
+| `path-payment-guards.test.js` | Destination readiness and strict-receive cap validation |
+| `path-payment.test.js` | Path-payment signing and submission behavior |
+| `path-payment-quote-*.test.js` | Payload validation and strict-send/strict-receive edge cases |
 
 ## When to Use
 

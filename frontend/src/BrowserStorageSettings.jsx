@@ -4,7 +4,7 @@ import { persistentStore } from "./persistentStore";
 const titles = {
   network: "Active network", customNetwork: "Custom network", fee: "Transaction fee",
   orderBook: "Order book pair", sendForm: "Last recipient and asset",
-  hideZeroAssets: "Balance visibility", submitted: "Successful submissions", failed: "Failed submissions",
+  hideZeroAssets: "Balance visibility", wallet: "Last used wallet", submitted: "Successful submissions", failed: "Failed submissions",
   accountSnapshot: "Offline account snapshot",
   contracts: "Contracts deployed from the Lab",
   watchlist: "Watched accounts",

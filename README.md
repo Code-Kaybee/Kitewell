@@ -73,11 +73,34 @@ Rate limiting is per client and route group, and in memory; see [Rate limiting](
 
 Every response has `X-Content-Type-Options`, `Referrer-Policy`, `Cross-Origin-Resource-Policy` and a `Content-Security-Policy` that lets a browser load nothing from it. Account, payment and builder answers also have `Cache-Control: no-store`.
 
+## Wallets
+
+The Wallet tab offers Freighter, Albedo, xBull, LOBSTR, WalletConnect and Ledger. Each sits behind the signer adapter (`frontend/src/walletAdapter.js`), and every adapter except Freighter's is downloaded only when picked.
+
+| Wallet | Sign transactions | Sign Soroban auth entries | Sign messages | Reports network | Reports account switches |
+|---|---|---|---|---|---|
+| Freighter | yes | yes | yes | yes | yes |
+| Albedo | yes | no | yes | no | no |
+| xBull | yes | no | yes | no | no |
+| LOBSTR | yes | no | yes | no | no |
+| WalletConnect | yes | no | no | yes (session chain) | no |
+| Ledger | yes | yes | no | no | no |
+
+The table describes the wallets. No screen in the Lab calls `signAuthEntry` or `signMessage` yet.
+
+A wallet that does not report its network will not sign until you confirm the passphrase it is signing for. A returned signature that was made for another network is refused.
+
+**Ledger** works over WebHID, so it needs Chrome, Edge or another Chromium browser, and the Stellar app 5.2.0 or later on the device. Choosing it lists the first five accounts on `44'/148'/i'` with their balances, or takes another index. While the device waits, the Lab shows the operations to compare with its screen. The Lab never asks the device to sign a bare hash, so a transaction too large for the device to display is refused.
+
+WalletConnect needs `VITE_WALLETCONNECT_PROJECT_ID` at build time; without it the option is disabled.
+
+The adapters call each wallet's own SDK and do not use `@creit.tech/stellar-wallets-kit`, which would bring its own UI and a second major version of `@stellar/stellar-sdk`.
+
 ## Content security policy
 
 `npm run build -w frontend` adds a `Content-Security-Policy` meta tag to the page (`frontend/csp.js`), because the static host cannot send headers. Scripts, styles and fonts come only from the site itself. The dev server has no policy, since hot reload needs inline scripts.
 
-`connect-src` lists the backend (`VITE_API_BASE`) and the preset Horizon, Soroban RPC and Friendbot URLs. It also allows any other `https:` host: custom networks, federation addresses and `stellar.toml` lookups use hosts that are not known at build time. Build with `VITE_CSP_PRESET_HOSTS_ONLY=true` to drop that allowance and those features. A custom network on plain `http:` is not supported either way.
+`connect-src` lists the backend (`VITE_API_BASE`) and the preset Horizon, Soroban RPC and Friendbot URLs. It also allows any other `https:` host: custom networks, federation addresses and `stellar.toml` lookups use hosts that are not known at build time. Build with `VITE_CSP_PRESET_HOSTS_ONLY=true` to drop that allowance and those features. A custom network on plain `http:` is not supported either way. A build with a WalletConnect project id also allows the WalletConnect relay (`wss://relay.walletconnect.com` and `.org`).
 
 A meta tag cannot set `frame-ancestors`. To stop other sites from framing the page, the host has to send that header.
 
@@ -117,6 +140,31 @@ npm test
 ```
 
 Vitest suite in `frontend/src/stellar.test.js` covers the stellar helpers (explorer URLs, asset/path parsing, Friendbot funding, balance/payment mapping, backend → Horizon fallback) with mocked Horizon SDK and API calls — CI-friendly, no Freighter wallet or network access required. `frontend/src/path-payment.test.js` covers amount normalization and path-payment operation building. `frontend/src/freighter.test.js` covers the Lab-tab Soroban registry reads and `register` invoke. `frontend/src/txInspector.test.js` covers decoding a payment envelope, a truncated XDR, the wrong-network passphrase error, and fee-bump inner transactions. `frontend/src/fee-setting.test.js` covers fee validation, persistence, and the per-operation fee used by payments, trustlines, and path payments; `frontend/src/fee-stats.test.js` covers the Horizon `/fee_stats` mapping.
+
+### Dependency policy
+
+GitHub Actions are pinned to reviewed commit SHAs. Rust uses the version in
+[`rust-toolchain.toml`](./rust-toolchain.toml), and Dependabot groups weekly
+updates for npm, Cargo, and workflow actions. The scheduled dependency-security
+workflow runs npm and RustSec advisory checks and verifies npm/Cargo licenses.
+The root npm lockfile is the workspace lock; its audit covers root, frontend,
+and backend packages together.
+Temporary advisory exceptions require a reason and expiry in
+[`security/advisory-allowlist.json`](./security/advisory-allowlist.json);
+expired or unused entries fail CI. A workflow download must verify its checksum
+in the same step.
+
+After reviewing an advisory, add its package, advisory id, reason, and expiry to
+the allowlist, then run the policy fixtures:
+
+```bash
+node --test scripts/check-advisories.test.mjs
+bash scripts/check-workflow-downloads.test.sh
+```
+
+Cargo licenses are configured in [`contracts/deny.toml`](./contracts/deny.toml);
+npm's approved SPDX identifiers are listed in
+[`security/license-policy.json`](./security/license-policy.json).
 
 ## Screenshots
 

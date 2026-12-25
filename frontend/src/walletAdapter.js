@@ -85,7 +85,7 @@ export async function assertWalletNetwork(expectedPassphrase, { subject } = {}) 
   const expectedLabel = subject ?? `the lab is on ${networkLabel(expectedPassphrase)}`;
   throw new WalletError(
     WALLET_ERROR.WRONG_NETWORK,
-    `Freighter is on ${walletLabel} but ${expectedLabel}. Switch either side to match before signing.`
+    `${getWalletAdapter().name ?? "Freighter"} is on ${walletLabel} but ${expectedLabel}. Switch either side to match before signing.`
   );
 }
 

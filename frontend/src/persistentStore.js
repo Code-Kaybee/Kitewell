@@ -20,7 +20,7 @@ const legacyKeys = {
 };
 
 const keyed = new Set(["submitted", "failed", "accountSnapshot"]);
-const known = new Set([...Object.keys(legacyKeys), ...keyed, "contracts", "watchlist"]);
+const known = new Set([...Object.keys(legacyKeys), ...keyed, "contracts", "watchlist", "wallet"]);
 const sizeOf = (value) => new TextEncoder().encode(JSON.stringify(value)).length;
 const asset = (value) => /^(XLM|[A-Za-z0-9]{1,12}:G[A-Z2-7]{55})$/.test(value);
 const publicAddress = (value) => StrKey.isValidEd25519PublicKey(value) || StrKey.isValidMed25519PublicKey(value);
@@ -98,6 +98,7 @@ function normalize(collection, value, now) {
     throw new Error("Sensitive data cannot be stored.");
   }
   if (collection === "network" && NETWORK_IDS.has(value)) return value;
+  if (collection === "wallet" && ["freighter", "albedo", "xbull", "lobstr", "walletconnect", "ledger"].includes(value)) return value;
   if (collection === "hideZeroAssets" && typeof value === "boolean") return value;
   if (collection === "watchlist" && Array.isArray(value) && value.length <= 20) {
     const addresses = new Set();

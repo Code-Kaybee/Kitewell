@@ -76,6 +76,19 @@ while IFS= read -r f; do
   fi
 done <<< "$CHANGED_FILES"
 
+# 5. A new download in a workflow must verify the artifact in that same step.
+WORKFLOW_FILES=()
+while IFS= read -r f; do
+  [[ -z "$f" ]] && continue
+  if [[ "$f" == .github/workflows/*.yml || "$f" == .github/workflows/*.yaml ]]; then
+    WORKFLOW_FILES+=("$f")
+  fi
+done <<< "$CHANGED_FILES"
+if [[ "${#WORKFLOW_FILES[@]}" -gt 0 ]] && ! bash scripts/check-workflow-downloads.sh "${WORKFLOW_FILES[@]}"; then
+  FLAGGED+=("workflow download needs a checksum verification in the same step")
+  FAIL=1
+fi
+
 echo ""
 if [[ "$FAIL" -eq 1 ]]; then
   echo "⚠️  Suspicious file pattern(s) found in this diff:"

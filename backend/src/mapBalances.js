@@ -23,6 +23,12 @@ export function mapBalance(balance) {
       isNative: false,
       isPoolShare: true,
       poolId: balance.liquidity_pool_id,
+      ...(balance.selling_liabilities !== undefined
+        ? { sellingLiabilities: balance.selling_liabilities }
+        : {}),
+      ...(balance.buying_liabilities !== undefined
+        ? { buyingLiabilities: balance.buying_liabilities }
+        : {}),
     };
   }
 
@@ -35,6 +41,12 @@ export function mapBalance(balance) {
       limit: null,
       ...(balance.sponsor ? { sponsor: balance.sponsor } : {}),
       isNative: true,
+      ...(balance.selling_liabilities !== undefined
+        ? { sellingLiabilities: balance.selling_liabilities }
+        : {}),
+      ...(balance.buying_liabilities !== undefined
+        ? { buyingLiabilities: balance.buying_liabilities }
+        : {}),
     };
   }
 
@@ -46,6 +58,12 @@ export function mapBalance(balance) {
     limit: balance.limit ?? null,
     ...(balance.sponsor ? { sponsor: balance.sponsor } : {}),
     isNative: false,
+    ...(balance.selling_liabilities !== undefined
+      ? { sellingLiabilities: balance.selling_liabilities }
+      : {}),
+    ...(balance.buying_liabilities !== undefined
+      ? { buyingLiabilities: balance.buying_liabilities }
+      : {}),
     isAuthorized:
       typeof balance.is_authorized === "boolean" ? balance.is_authorized : null,
     isAuthorizedToMaintainLiabilities:

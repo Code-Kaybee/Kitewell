@@ -14,6 +14,15 @@ import { securityHeaders } from "./securityHeaders.js";
 import { resolveContractIds } from "./contractIds.js";
 import { createSorobanRpcClient, readContractInstance } from "./sorobanRpc.js";
 import { listRegistryEvents } from "./indexer.js";
+import { createCacheTtlMap } from "./cacheTtlMap.js";
+import {
+  fetchBalanceHistory,
+  normalizeAsset,
+  normalizeInterval,
+  parseRange,
+  parseIncludeEvents,
+  parseTimeValue,
+} from "./balanceHistory.js";
 
 const BUILDER_PAGE_MAX = 50;
 const ACCOUNT_BATCH_MAX = 20;
@@ -155,6 +164,7 @@ export function createApp({
   app.locals.store = store;
   const readCache = new Map();
   const cacheVersion = new Map();
+  const balanceHistoryCache = createCacheTtlMap({ ttlMs: 60_000 });
   const cacheKey = (network, address, route) => `${network}:${address}:${route}`;
   const accountKey = (network, address) => `${network}:${address}`;
   const cached = (key) => {
@@ -442,6 +452,67 @@ export function createApp({
           status === 404
             ? `Account not found on ${network.label}. Fund with Friendbot first.`
             : "Horizon request failed",
+        detail: err?.message,
+      });
+    }
+  });
+
+  app.get("/api/account/:address/balance-history", async (req, res) => {
+    const { address } = req.params;
+    if (!StellarSdk.StrKey.isValidEd25519PublicKey(address)) {
+      return res.status(400).json({ error: "Invalid Stellar public key" });
+    }
+
+    const network = requestNetwork(req, res);
+    if (!network) return;
+
+    let asset;
+    let interval;
+    let range;
+    let includeEvents;
+    try {
+      asset = normalizeAsset(req.query.asset);
+      interval = normalizeInterval(req.query.interval);
+      range = parseRange({
+        from: req.query.from,
+        to: req.query.to,
+        interval,
+      });
+      includeEvents = parseIncludeEvents(req.query);
+    } catch (err) {
+      return res.status(400).json({ error: err.message });
+    }
+
+    const fromKey = parseTimeValue(req.query.from);
+    const toKey = parseTimeValue(req.query.to);
+    const key = `${network.network}:${address}:balance-history:${asset.key}:${fromKey ?? "default"}:${toKey ?? "default"}:${interval}:${includeEvents ? 1 : 0}`;
+    const hit = balanceHistoryCache.get(key);
+    if (hit) return res.json(hit);
+
+    try {
+      const server = serverFor(network.network);
+      const account = await server.loadAccount(address);
+      const result = await fetchBalanceHistory({
+        server,
+        address,
+        account,
+        asset,
+        fromMs: range.fromMs,
+        toMs: range.toMs,
+        interval,
+        includeEvents,
+      });
+      balanceHistoryCache.set(key, result);
+      res.json(result);
+    } catch (err) {
+      if (err?.response?.status === 404) {
+        return res.status(404).json({
+          error: `Account not found on ${network.label}. Fund with Friendbot first.`,
+          detail: err?.message,
+        });
+      }
+      res.status(502).json({
+        error: "Could not load balance history",
         detail: err?.message,
       });
     }

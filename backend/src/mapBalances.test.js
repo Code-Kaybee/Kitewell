@@ -112,6 +112,20 @@ test("mapBalance preserves the Horizon sponsor on a credit trustline", () => {
   assert.equal(result.sponsor, sponsor);
 });
 
+test("mapBalance preserves selling and buying liabilities", () => {
+  const result = mapBalance({
+    asset_type: "credit_alphanum4",
+    asset_code: "USDC",
+    asset_issuer: "GISSUER",
+    balance: "10.0000000",
+    selling_liabilities: "2.0000000",
+    buying_liabilities: "3.0000000",
+  });
+
+  assert.equal(result.sellingLiabilities, "2.0000000");
+  assert.equal(result.buyingLiabilities, "3.0000000");
+});
+
 test("mapBalance marks missing trustline flags as unknown", () => {
   const result = mapBalance({
     asset_type: "credit_alphanum4",

@@ -1,4 +1,5 @@
 import { createStreamManager } from "./streamManager";
+import { toStroops } from "./amountFormat";
 
 /**
  * Account-effect helpers.
@@ -95,6 +96,28 @@ const LABEL_BUILDERS = {
       effect.asset_code,
       effect.asset_issuer
     )}`,
+  account_created: (effect) =>
+    `Account created with ${effect.starting_balance ?? "—"} XLM`,
+  account_removed: () => "Account removed",
+  clawback: (effect) =>
+    `Clawback ${amountText(
+      effect.amount,
+      effect.asset_type,
+      effect.asset_code,
+      effect.asset_issuer
+    )}`,
+  claimable_balance_claimed: (effect) => {
+    const asset = typeof effect.asset === "string" && effect.asset.includes(":")
+      ? effect.asset
+      : effect.asset === "native" || !effect.asset
+        ? "XLM"
+        : effect.asset;
+    return `Claimable balance claimed ${effect.amount ?? "—"} ${asset}`;
+  },
+  liquidity_pool_deposited: (effect) =>
+    `Liquidity pool deposited ${effect.shares_received ?? "—"} shares`,
+  liquidity_pool_withdrew: (effect) =>
+    `Liquidity pool withdrew ${effect.shares_redeemed ?? "—"} shares`,
 };
 
 /**
@@ -255,3 +278,189 @@ export function createAccountEffectsStream({
     getState: () => ({ ...state }),
   };
 }
+
+function signedStroopsValue(value) {
+  const text = String(value ?? "").trim();
+  if (/^-?\d+(\.\d+)?$/.test(text) && text.startsWith("-")) {
+    try {
+      return -toStroops(text.slice(1));
+    } catch {
+      return null;
+    }
+  }
+  try {
+    return toStroops(text);
+  } catch {
+    return null;
+  }
+}
+
+function chartTime(value) {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value !== "string" || !value.trim()) return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * Build plain SVG chart geometry for an account balance-history response.
+ *
+ * `null` point balances (a trustline break or a gap before the earliest
+ * trustworthy point) break the line path instead of drawing a zero. The
+ * reserve line and gap bands are returned as coordinates for the SVG view.
+ * Amounts are compared as BigInt stroops; only the normalised 0–1 ratio is a
+ * Number for positioning.
+ *
+ * @param {object} input
+ * @param {object[]} [input.points]
+ * @param {string|null} [input.reserve] Reserve balance text for native XLM.
+ * @param {object|null} [input.gap] `{ from, to, reason }` rectangular gap.
+ * @param {string|number} [input.from]
+ * @param {string|number} [input.to]
+ * @param {number} [input.width]
+ * @param {number} [input.height]
+ * @param {{left:number,right:number,top:number,bottom:number}} [input.padding]
+ */
+export function buildBalanceHistoryChart({
+  points = [],
+  reserve = null,
+  gap = null,
+  from = null,
+  to = null,
+  width = 480,
+  height = 180,
+  padding = { left: 48, right: 12, top: 12, bottom: 24 },
+} = {}) {
+  const list = Array.isArray(points) ? points : [];
+  const fromMs = chartTime(from) ?? chartTime(list[0]?.closedAt) ?? 0;
+  const toMs = chartTime(to) ?? chartTime(list[list.length - 1]?.closedAt) ?? fromMs;
+  const plotWidth = Math.max(1, width - padding.left - padding.right);
+  const plotHeight = Math.max(1, height - padding.top - padding.bottom);
+
+  const valid = [];
+  const values = [];
+  for (const point of list) {
+    if (!point || point.balance === null || point.balance === undefined) continue;
+    const stroops = signedStroopsValue(point.balance);
+    if (stroops === null) continue;
+    const timeMs = chartTime(point.closedAt) ?? fromMs;
+    values.push(stroops);
+    valid.push({ point, stroops, timeMs });
+  }
+  const reserveStroops = reserve === null || reserve === undefined || reserve === ""
+    ? null
+    : signedStroopsValue(reserve);
+  if (reserveStroops !== null) values.push(reserveStroops);
+  values.push(0n);
+
+  let min = values[0];
+  let max = values[0];
+  for (const value of values) {
+    if (value < min) min = value;
+    if (value > max) max = value;
+  }
+  const range = max === min ? 1n : max - min;
+
+  function xFor(timeMs) {
+    if (toMs === fromMs) return padding.left + plotWidth / 2;
+    const ratio = Math.min(1, Math.max(0, (timeMs - fromMs) / (toMs - fromMs)));
+    return padding.left + ratio * plotWidth;
+  }
+  function yFor(stroops) {
+    const ratio = Number(((stroops - min) * 10_000n) / range) / 10_000;
+    return padding.top + (1 - ratio) * plotHeight;
+  }
+
+  const segments = [];
+  let current = [];
+  const plottedPoints = [];
+  for (let index = 0; index < list.length; index += 1) {
+    const point = list[index];
+    if (!point || point.balance === null || point.balance === undefined) {
+      if (current.length > 0) {
+        segments.push({ points: current, path: current.map((item, i) => `${i === 0 ? "M" : "L"}${item.x.toFixed(2)} ${item.y.toFixed(2)}`).join(" ") });
+        current = [];
+      }
+      continue;
+    }
+    const stroops = signedStroopsValue(point.balance);
+    if (stroops === null) continue;
+    const timeMs = chartTime(point.closedAt) ?? fromMs;
+    const item = {
+      x: xFor(timeMs),
+      y: yFor(stroops),
+      timeMs,
+      point,
+    };
+    current.push(item);
+    plottedPoints.push(item);
+  }
+  if (current.length > 0) {
+    segments.push({ points: current, path: current.map((item, i) => `${i === 0 ? "M" : "L"}${item.x.toFixed(2)} ${item.y.toFixed(2)}`).join(" ") });
+  }
+
+  const gapRects = [];
+  const gapFrom = chartTime(gap?.from);
+  const gapTo = chartTime(gap?.to);
+  if (gap && gapFrom !== null && gapTo !== null && gapTo > gapFrom) {
+    const x = xFor(gapFrom);
+    const endX = xFor(gapTo);
+    gapRects.push({
+      x,
+      width: Math.max(0, endX - x),
+      y: padding.top,
+      height: plotHeight,
+      reason: gap.reason ?? "history_gap",
+      label: gap.to,
+    });
+  }
+  // Also shade consecutive null points so a trustline break is visible.
+  let nullStart = null;
+  let nullEnd = null;
+  let nullReason = null;
+  for (const point of list) {
+    const isNull = !point || point.balance === null || point.balance === undefined;
+    const timeMs = chartTime(point?.closedAt);
+    if (isNull && timeMs !== null) {
+      if (nullStart === null) nullStart = timeMs;
+      nullEnd = timeMs;
+      nullReason = point?.reason ?? nullReason;
+    } else if (nullStart !== null && nullEnd !== null) {
+      const x = xFor(nullStart);
+      const endX = xFor(nullEnd);
+      if (endX > x) {
+        gapRects.push({ x, width: endX - x, y: padding.top, height: plotHeight, reason: nullReason ?? "break", label: null });
+      }
+      nullStart = null;
+      nullEnd = null;
+      nullReason = null;
+    }
+  }
+  if (nullStart !== null && nullEnd !== null) {
+    const x = xFor(nullStart);
+    const endX = xFor(nullEnd);
+    if (endX > x) {
+      gapRects.push({ x, width: endX - x, y: padding.top, height: plotHeight, reason: nullReason ?? "break", label: null });
+    }
+  }
+
+  return {
+    width,
+    height,
+    padding,
+    plotWidth,
+    plotHeight,
+    min,
+    max,
+    points: plottedPoints,
+    segments,
+    reserveY: reserveStroops === null ? null : yFor(reserveStroops),
+    reserve,
+    gapRects,
+    latest: plottedPoints.at(-1) ?? null,
+    first: plottedPoints[0] ?? null,
+  };
+}
+
+export const buildBalanceChart = buildBalanceHistoryChart;
+export const balanceHistoryChart = buildBalanceHistoryChart;

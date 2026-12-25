@@ -27,22 +27,31 @@ function parseWhole(value) {
  *
  * @param {object|null|undefined} transaction Horizon transaction record.
  * @returns {{ fee_charged: string|null, operation_count: number|null,
- *   fee_bumped: boolean }}
+ *   fee_bumped: boolean, outer_hash: string|null, inner_hash: string|null }}
  */
 export function mapTransactionFee(transaction) {
   const record = transaction && typeof transaction === "object" ? transaction : {};
   const fee = parseWhole(record.fee_charged);
   const operations = parseWhole(record.operation_count);
+  const feeBumped = Boolean(record.fee_bump_transaction || record.inner_transaction);
   return {
     fee_charged: fee === null ? null : fee.toString(),
     operation_count: operations === null ? null : Number(operations),
-    fee_bumped: Boolean(record.fee_bump_transaction || record.inner_transaction),
+    fee_bumped: feeBumped,
+    outer_hash: feeBumped
+      ? readHash(record.fee_bump_transaction?.hash ?? record.hash)
+      : null,
+    inner_hash: feeBumped ? readHash(record.inner_transaction?.hash) : null,
   };
 }
 
 /** A non-blank address string, trimmed; anything else is null. */
 function readAddress(value) {
   return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function readHash(value) {
+  return typeof value === "string" && value.trim() ? value.trim().toLowerCase() : null;
 }
 
 /**

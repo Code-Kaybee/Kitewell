@@ -1,0 +1,80 @@
+name: Dependency security
+
+on:
+  pull_request:
+    paths:
+      - "package.json"
+      - "package-lock.json"
+      - "frontend/package.json"
+      - "frontend/package-lock.json"
+      - "backend/package.json"
+      - "contracts/Cargo.toml"
+      - "contracts/Cargo.lock"
+      - "contracts/deny.toml"
+      - "security/**"
+      - "scripts/check-advisories.mjs"
+      - ".github/workflows/dependency-security.yml"
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dependency-security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    name: Audit npm, Cargo, and licenses
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "20"
+          cache: npm
+
+      - name: Install npm dependencies without lifecycle scripts
+        run: npm ci --ignore-scripts
+
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        run: echo "channel=$(sed -n 's/^channel = \"\([^\"]*\)\"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+
+      - name: Install pinned Cargo audit tools
+        run: |
+          cargo install --locked --version 0.23.0 cargo-audit
+          cargo install --locked --version 0.22.3 cargo-deny
+
+      - name: Audit npm production dependencies in all workspaces
+        continue-on-error: true
+        run: npm audit --workspaces --include-workspace-root --omit=dev --audit-level=high --json > npm-audit.json
+
+      - name: Audit Cargo dependencies
+        continue-on-error: true
+        run: cargo audit --file contracts/Cargo.lock --json > cargo-audit.json
+
+      - name: Enforce advisory allowlist and expiry dates
+        run: node scripts/check-advisories.mjs security/advisory-allowlist.json npm-audit.json cargo-audit.json
+
+      - name: Check Cargo license policy
+        run: cd contracts && cargo deny check licenses
+
+      - name: Check npm license policy
+        shell: bash
+        run: |
+          allowed="$(node -e 'process.stdout.write(require("./security/license-policy.json").npmAllowed.join(";"))')"
+          npm exec --yes --package=license-checker-rseidelsohn@4.4.2 -- license-checker-rseidelsohn --start . --excludePrivatePackages --onlyAllow "$allowed"
+
+      - name: Test advisory policy fixtures
+        run: node --test scripts/check-advisories.test.mjs

@@ -28,6 +28,11 @@ describe("page policy", () => {
     ]);
   });
 
+  it("allows the WalletConnect relay only for builds with a project id", () => {
+    expect(directives(buildPolicy())["connect-src"]).not.toContain("wss://relay.walletconnect.com");
+    expect(directives(buildPolicy({ walletConnect: true }))["connect-src"]).toContain("wss://relay.walletconnect.com");
+  });
+
   it("can be limited to those hosts", () => {
     const connect = directives(buildPolicy({ anyHttps: false }))["connect-src"];
     expect(connect).not.toContain("https:");

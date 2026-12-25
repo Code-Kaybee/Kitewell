@@ -87,7 +87,7 @@ describe("the payments list a stream builds", () => {
     expect(Object.keys(run.controller.getRecords()[0]).sort()).toEqual(
       [
         "amount", "asset_code", "asset_type", "created_at", "fee_account", "fee_bumped", "fee_charged",
-        "from", "id", "operation_count", "source_account", "to", "transaction_hash",
+        "from", "id", "inner_hash", "operation_count", "outer_hash", "source_account", "to", "transaction_hash",
       ].sort()
     );
   });

@@ -103,6 +103,88 @@ describe("getIssuedAssetTrustlines", () => {
     expect(accountsCallMock).toHaveBeenCalledTimes(1);
   });
 
+  it("follows Horizon cursors and reports the total loaded holder count", async () => {
+    const secondHolder = StellarSdk.Keypair.random().publicKey();
+    const next = vi.fn().mockResolvedValue({
+      records: [
+        {
+          account_id: secondHolder,
+          balances: [
+            {
+              asset_code: "USDC",
+              asset_issuer: ISSUER,
+              balance: "4.0000000",
+              limit: "50.0000000",
+              is_authorized: false,
+              is_authorized_to_maintain_liabilities: true,
+              is_clawback_enabled: true,
+              selling_liabilities: "1.0000000",
+              buying_liabilities: "2.0000000",
+              sponsor: HOLDER,
+            },
+          ],
+        },
+      ],
+    });
+    accountsCallMock.mockResolvedValue({
+      records: [
+        {
+          account_id: HOLDER,
+          balances: [
+            {
+              asset_code: "USDC",
+              asset_issuer: ISSUER,
+              balance: "12.0000000",
+              is_authorized: true,
+            },
+          ],
+        },
+      ],
+      next,
+    });
+    const progress = vi.fn();
+
+    const rows = await getIssuedAssetTrustlines(ISSUER, "USDC", {
+      onProgress: progress,
+    });
+
+    expect(rows).toHaveLength(2);
+    expect(rows[1]).toMatchObject({
+      holder: secondHolder,
+      isAuthorizedToMaintainLiabilities: true,
+      isClawbackEnabled: true,
+      sellingLiabilities: "1.0000000",
+      buyingLiabilities: "2.0000000",
+      sponsor: HOLDER,
+    });
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(progress).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        assetCode: "USDC",
+        page: 2,
+        loaded: 2,
+      })
+    );
+    expect(progress.mock.calls.at(-1)[0].rows).toHaveLength(2);
+  });
+
+  it("stops pagination when cancelled", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const next = vi.fn();
+    accountsCallMock.mockResolvedValue({
+      records: [{ account_id: HOLDER, balances: [] }],
+      next,
+    });
+
+    await expect(
+      getIssuedAssetTrustlines(ISSUER, "USDC", {
+        signal: controller.signal,
+      })
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(next).not.toHaveBeenCalled();
+  });
+
   it("queries one asset directly when a code is supplied", async () => {
     accountsCallMock.mockResolvedValue({ records: [] });
 
