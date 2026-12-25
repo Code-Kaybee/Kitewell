@@ -11,7 +11,7 @@
     "test:coverage": "c8 --all --include 'src/**/*.js' --exclude 'src/**/*.test.js' --reporter=json-summary --reporter=lcov --report-dir=coverage node --test"
   },
   "dependencies": {
-    "@stellar/stellar-sdk": "^16.0.1",
+    "@stellar/stellar-sdk": "^16.4.1",
     "cors": "^2.8.5",
     "express": "^5.1.0"
   }

@@ -1,6 +1,27 @@
 {
   "advisories": [
     {
+      "ecosystem": "npm",
+      "id": "@stellar/stellar-sdk@>=15.0.1",
+      "package": "@stellar/stellar-sdk",
+      "expires": "2027-01-25",
+      "reason": "The supported Stellar SDK 16.x release still pins axios 1.20.0 internally, and npm's workspace lock resolution retains that exact nested version despite the root override. Reassess when the SDK ships a compatible release with patched axios."
+    },
+    {
+      "ecosystem": "npm",
+      "id": "GHSA-6746-99mh-37fc",
+      "package": "axios",
+      "expires": "2027-01-25",
+      "reason": "This finding is limited to the exact axios 1.20.0 nested under the Stellar SDK. Reassess with the next SDK release."
+    },
+    {
+      "ecosystem": "npm",
+      "id": "GHSA-26pv-57r2-4g6r",
+      "package": "axios",
+      "expires": "2027-01-25",
+      "reason": "This finding is limited to the exact axios 1.20.0 nested under the Stellar SDK. Reassess with the next SDK release."
+    },
+    {
       "ecosystem": "cargo",
       "id": "RUSTSEC-2026-0387",
       "package": "crypto-bigint",
