@@ -77,6 +77,9 @@ const { submitMultisigEnvelope } = await import("./multisigEnvelope");
 const { saveFeeSetting } = await import("./feeSetting");
 const { setActiveNetwork } = await import("./network");
 const { resetSequenceCoordinator } = await import("./sequenceCoordinator");
+const { createInflightStore, setInflightStore } = await import("./inflightStore");
+const { isStuckTransaction, STUCK_TRANSACTION_WAIT_MS } = await import("./feeBumpPricing");
+const { mapTransactionFee } = await import("./historyFee");
 
 const SOURCE = StellarSdk.Keypair.random();
 const DESTINATION = StellarSdk.Keypair.random();
@@ -137,6 +140,7 @@ beforeEach(() => {
   setActiveNetwork("TESTNET");
   resetSequenceCoordinator();
   vi.stubGlobal("localStorage", memoryStorage());
+  setInflightStore(createInflightStore({ storage: globalThis.localStorage }));
   vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, json: async () => ({}) })));
   saveFeeSetting({ source: "custom", stroops: SELECTED_FEE });
   vi.clearAllMocks();
@@ -421,6 +425,213 @@ describe("migrated classic flows honour the selected fee", () => {
       SELECTED_FEE
     );
     expectSelectedFee(lastSubmitted(), 2);
+  });
+
+  it("detects a stuck submission, speeds it up, and links its inner and outer hashes", async () => {
+    const createdAt = Date.now() - STUCK_TRANSACTION_WAIT_MS - 1;
+    const store = createInflightStore({
+      storage: globalThis.localStorage,
+      now: () => createdAt,
+    });
+    store.setKeepEnvelopes(true);
+    setInflightStore(store);
+
+    const xdr = await freighter.buildUnsignedEnvelope(SOURCE.publicKey(), [
+      StellarSdk.Operation.payment({
+        destination: DESTINATION.publicKey(),
+        asset: StellarSdk.Asset.native(),
+        amount: "1",
+      }),
+    ]);
+    const inner = StellarSdk.TransactionBuilder.fromXDR(xdr, PASSPHRASE);
+    inner.sign(SOURCE);
+    const innerHash = Buffer.from(inner.hash()).toString("hex");
+    store.recordBeforeSend({
+      hash: innerHash,
+      networkPassphrase: PASSPHRASE,
+      networkId: "TESTNET",
+      sourceAccount: SOURCE.publicKey(),
+      label: "payment",
+      operationKinds: ["payment"],
+      envelopeXdr: inner.toXDR(),
+    });
+    const tracked = store.visible({
+      sourceAccount: SOURCE.publicKey(),
+      networkPassphrase: PASSPHRASE,
+    })[0];
+
+    expect(isStuckTransaction(tracked, createdAt + STUCK_TRANSACTION_WAIT_MS)).toBe(true);
+    const result = await freighter.speedUpTransactionWithFreighter(
+      SOURCE.publicKey(),
+      tracked.envelopeXdr,
+      { p99: "400" }
+    );
+
+    expect(result).toMatchObject({
+      innerHash,
+      outerHash: result.hash,
+      feePerOperation: "400",
+    });
+    expect(lastSubmitted()).toBeInstanceOf(StellarSdk.FeeBumpTransaction);
+    expect(lastSubmitted().fee).toBe("800");
+    expect(
+      store.visible({
+        sourceAccount: SOURCE.publicKey(),
+        networkPassphrase: PASSPHRASE,
+      }).find((record) => record.hash === innerHash).linkedOuterHash
+    ).toBe(result.outerHash);
+    expect(
+      mapTransactionFee({
+        hash: result.outerHash,
+        fee_charged: "800",
+        operation_count: 1,
+        fee_bump_transaction: { hash: result.outerHash },
+        inner_transaction: { hash: result.innerHash },
+      })
+    ).toMatchObject({ outer_hash: result.outerHash, inner_hash: innerHash });
+
+    const firstBump = store.listAll().find((record) => record.hash === result.outerHash);
+    const secondResult = await freighter.speedUpTransactionWithFreighter(
+      SOURCE.publicKey(),
+      firstBump.envelopeXdr,
+      { p99: "400" }
+    );
+    expect(secondResult.feePerOperation).toBe("401");
+    expect(lastSubmitted().fee).toBe("802");
+  });
+
+  it("rejects a sub-minimum fee before opening Freighter", async () => {
+    const xdr = await freighter.buildUnsignedEnvelope(SOURCE.publicKey(), [
+      StellarSdk.Operation.payment({
+        destination: DESTINATION.publicKey(),
+        asset: StellarSdk.Asset.native(),
+        amount: "1",
+      }),
+    ]);
+    const inner = StellarSdk.TransactionBuilder.fromXDR(xdr, PASSPHRASE);
+    inner.sign(SOURCE);
+
+    await expect(
+      freighter.feeBumpInnerEnvelopeWithFreighter(
+        SOURCE.publicKey(),
+        inner.toXDR(),
+        "249"
+      )
+    ).rejects.toThrow(/at least 250 stroops/i);
+    expect(signTransactionMock).not.toHaveBeenCalled();
+  });
+
+  it("reports the inner action as successful when Horizon says it was already applied", async () => {
+    const xdr = await freighter.buildUnsignedEnvelope(SOURCE.publicKey(), [
+      StellarSdk.Operation.payment({
+        destination: DESTINATION.publicKey(),
+        asset: StellarSdk.Asset.native(),
+        amount: "1",
+      }),
+    ]);
+    const inner = StellarSdk.TransactionBuilder.fromXDR(xdr, PASSPHRASE);
+    inner.sign(SOURCE);
+    const innerHash = Buffer.from(inner.hash()).toString("hex");
+    const error = new Error("The inner transaction has already succeeded.");
+    error.response = {
+      data: {
+        extras: {
+          result_codes: {
+            transaction: "tx_fee_bump_inner_success",
+            operations: [],
+          },
+        },
+      },
+    };
+    submitTransactionMock.mockRejectedValueOnce(error);
+
+    await expect(
+      freighter.feeBumpInnerEnvelopeWithFreighter(
+        SOURCE.publicKey(),
+        inner.toXDR(),
+        "300"
+      )
+    ).resolves.toMatchObject({ alreadyApplied: true, hash: innerHash });
+  });
+
+  it("checks the fee source balance before opening Freighter", async () => {
+    const xdr = await freighter.buildUnsignedEnvelope(SOURCE.publicKey(), [
+      StellarSdk.Operation.payment({
+        destination: DESTINATION.publicKey(),
+        asset: StellarSdk.Asset.native(),
+        amount: "1",
+      }),
+    ]);
+    const inner = StellarSdk.TransactionBuilder.fromXDR(xdr, PASSPHRASE);
+    inner.sign(SOURCE);
+    const poorAccount = accountFor(SOURCE.publicKey());
+    poorAccount.balances[0].balance = "0.0000001";
+    loadAccountMock.mockResolvedValueOnce(poorAccount);
+
+    await expect(
+      freighter.feeBumpInnerEnvelopeWithFreighter(
+        SOURCE.publicKey(),
+        inner.toXDR(),
+        "250"
+      )
+    ).rejects.toThrow(/insufficient XLM balance/i);
+    expect(signTransactionMock).not.toHaveBeenCalled();
+  });
+
+  it("uses the base fee for a zero-fee inner and permits a cross-source fee payer", async () => {
+    const zeroFeeInner = new StellarSdk.TransactionBuilder(
+      new StellarSdk.Account(SOURCE.publicKey(), "7"),
+      { fee: "0", networkPassphrase: PASSPHRASE }
+    )
+      .addOperation(
+        StellarSdk.Operation.payment({
+          destination: DESTINATION.publicKey(),
+          asset: StellarSdk.Asset.native(),
+          amount: "1",
+        })
+      )
+      .setTimeout(30)
+      .build();
+    zeroFeeInner.sign(SOURCE);
+
+    const result = await freighter.feeBumpInnerEnvelopeWithFreighter(
+      DESTINATION.publicKey(),
+      zeroFeeInner.toXDR(),
+      "100"
+    );
+
+    expect(result.feePerOperation).toBe("100");
+    expect(lastSubmitted()).toBeInstanceOf(StellarSdk.FeeBumpTransaction);
+    expect(lastSubmitted().fee).toBe("200");
+    expect(lastSubmitted().innerTransaction.source).toBe(SOURCE.publicKey());
+  });
+
+  it("rejects an expired inner time bound before signing", async () => {
+    const inner = new StellarSdk.TransactionBuilder(
+      new StellarSdk.Account(SOURCE.publicKey(), "7"),
+      { fee: SELECTED_FEE, networkPassphrase: PASSPHRASE }
+    )
+      .addOperation(
+        StellarSdk.Operation.payment({
+          destination: DESTINATION.publicKey(),
+          asset: StellarSdk.Asset.native(),
+          amount: "1",
+        })
+      )
+      .setTimebounds(0, Math.floor(Date.now() / 1000) - 1)
+      .build();
+    inner.sign(SOURCE);
+    loadAccountMock.mockClear();
+
+    await expect(
+      freighter.feeBumpInnerEnvelopeWithFreighter(
+        SOURCE.publicKey(),
+        inner.toXDR(),
+        SELECTED_FEE
+      )
+    ).rejects.toThrow(/time bounds have expired/i);
+    expect(signTransactionMock).not.toHaveBeenCalled();
+    expect(loadAccountMock).not.toHaveBeenCalled();
   });
 
   it("endSponsorshipWithFreighter uses the selected fee", async () => {

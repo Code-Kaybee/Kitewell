@@ -941,3 +941,90 @@ body {
   text-align: left;
   padding: 2px 12px 2px 0;
 }
+
+/* Issue #854: account balance history chart and table */
+.balance-history-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.balance-history__selectors {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.balance-history__selectors .input {
+  width: 100%;
+}
+.balance-history {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.balance-history__toolbar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.balance-history__views {
+  display: flex;
+  gap: 6px;
+}
+.balance-chart {
+  width: 100%;
+  height: auto;
+  min-height: 180px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--ink-2);
+}
+.balance-chart__axis {
+  stroke: var(--line-strong);
+  stroke-width: 1;
+}
+.balance-chart__line {
+  stroke: var(--sun);
+  stroke-width: 2;
+  vector-effect: non-scaling-stroke;
+}
+.balance-chart__reserve {
+  stroke: var(--ember);
+  stroke-width: 1.5;
+  stroke-dasharray: 5 4;
+}
+.balance-chart__gap {
+  fill: rgba(91, 159, 212, 0.14);
+}
+.balance-chart__latest {
+  fill: var(--sun);
+}
+.balance-chart__label {
+  fill: var(--muted);
+  font-size: 10px;
+  font-family: var(--sans);
+}
+.balance-history__table-wrap {
+  overflow-x: auto;
+}
+.balance-history__table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.balance-history__table caption {
+  text-align: left;
+  color: var(--muted);
+  padding-bottom: 6px;
+}
+.balance-history__table th,
+.balance-history__table td {
+  text-align: left;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+}
+.balance-history__break-row td {
+  color: var(--muted);
+  font-style: italic;
+}

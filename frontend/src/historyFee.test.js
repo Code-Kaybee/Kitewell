@@ -26,6 +26,8 @@ describe("mapTransactionFee", () => {
       fee_charged: "100",
       operation_count: 1,
       fee_bumped: false,
+      outer_hash: null,
+      inner_hash: null,
     });
   });
 
@@ -34,6 +36,8 @@ describe("mapTransactionFee", () => {
       fee_charged: "400",
       operation_count: 1,
       fee_bumped: true,
+      outer_hash: "b".repeat(64),
+      inner_hash: "c".repeat(64),
     });
   });
 
@@ -43,6 +47,8 @@ describe("mapTransactionFee", () => {
         fee_charged: null,
         operation_count: null,
         fee_bumped: false,
+        outer_hash: null,
+        inner_hash: null,
       });
     }
   });

@@ -1,7 +1,7 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { createFreighterAdapter } from "./freighterAdapter";
 import { createMemoryWalletAdapter } from "./memoryWalletAdapter";
-import { getActiveNetwork } from "./network";
+import { captureNetworkContext } from "./networkContext";
 import { setWalletAdapter } from "./walletAdapter";
 
 /**
@@ -63,7 +63,7 @@ export function installWalletStub(api = {}) {
       const result = await fn();
       if (result) return result;
     }
-    const active = getActiveNetwork();
+    const active = captureNetworkContext();
     return { network: active.id, networkPassphrase: active.passphrase };
   };
   const base = createFreighterAdapter({ api: { ...api, getNetwork: network } });

@@ -32,9 +32,27 @@ All wallet access goes through one signer adapter boundary (`frontend/src/wallet
 - **Testnet-Only by Default:** The default configuration for all contracts, indexers, and frontend applications is strictly locked to **Stellar Testnet** (`Test SDF Network ; September 2015`).
 - **Mainnet Protection:** The network selector offers Testnet and Futurenet only. Testnet is the default. Transactions are signed with the selected network's passphrase. The selector rejects any other network id, including public mainnet. Do not deploy or run production funds against un-audited experimental smart contract endpoints.
 
+## 3. Dependency and Workflow Supply Chain
+
+- CI and deployment workflows pin third-party actions to full commit SHAs. Keep
+  the release tag as a comment beside each pin and verify the SHA from the
+  action repository before changing it.
+- `rust-toolchain.toml` is the single Rust toolchain pin used locally and by
+  CI. Update it deliberately with contract dependency changes.
+- Dependabot opens grouped weekly updates for npm, Cargo, and GitHub Actions.
+  The scheduled dependency-security workflow checks npm production advisories,
+  RustSec advisories, and the repository's npm/Cargo license policies.
+- Temporary advisory exceptions belong in
+  [`security/advisory-allowlist.json`](security/advisory-allowlist.json). Each
+  entry must name the ecosystem, advisory, package, expiry date, and reason.
+  Expired and unused entries fail CI; remove an entry when its fix lands.
+- `scripts/check-pr-artifacts.sh` checks workflow download commands. Any new
+  `curl`, `wget`, or `gh release download` command must verify a checksum in
+  the same workflow step.
+
 ---
 
-## 3. Reporting a Vulnerability
+## 4. Reporting a Vulnerability
 
 We take the security of our platform and user assets seriously. If you discover a security vulnerability, please report it responsibly:
 

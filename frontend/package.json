@@ -12,10 +12,16 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@albedo-link/intent": "^0.13.0",
+    "@creit.tech/xbull-wallet-connect": "^0.4.0",
     "@fontsource-variable/dm-sans": "^5.3.1",
     "@fontsource-variable/syne": "^5.3.1",
+    "@ledgerhq/hw-app-str": "^7.9.0",
+    "@ledgerhq/hw-transport-webhid": "^6.36.0",
+    "@lobstrco/signer-extension-api": "^3.0.0",
     "@stellar/freighter-api": "^6.0.1",
     "@stellar/stellar-sdk": "^16.0.1",
+    "@walletconnect/sign-client": "^2.26.2",
     "buffer": "^6.0.3",
     "qrcode": "^1.5.4",
     "react": "^19.2.6",

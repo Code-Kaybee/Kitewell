@@ -63,13 +63,15 @@ describe("Horizon path quotes", () => {
     expect(url).toContain("source_amount=10");
     expect(url).toContain(`destination=${DESTINATION}`);
 
-    expect(paths).toEqual([
+    expect(paths).toMatchObject([
       {
         sourceAmount: "10.0000000",
         destinationAmount: "9.5000000",
         path: [{ isNative: false, code: "USDC", issuer: ISSUER }],
+        ledger: null,
       },
     ]);
+    expect(paths[0].fetchedAt).toEqual(expect.any(Number));
   });
 
   it("returns an empty list when Horizon finds no path", async () => {

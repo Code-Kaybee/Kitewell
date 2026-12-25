@@ -15,6 +15,105 @@
 
 import { buildAsset, parsePathAssets } from "./stellar";
 
+const STROOPS = 10_000_000n;
+const BASIS_POINTS = 10_000n;
+
+function amountToStroops(value, label) {
+  const text = String(value ?? "").trim();
+  if (!/^\d+(?:\.\d{1,7})?$/.test(text)) {
+    throw new Error(`${label} must be a non-negative number with up to 7 decimals.`);
+  }
+  const [whole, fraction = ""] = text.split(".");
+  return BigInt(whole) * STROOPS + BigInt(fraction.padEnd(7, "0"));
+}
+
+function formatStroops(value) {
+  const stroops = BigInt(value);
+  return `${stroops / STROOPS}.${String(stroops % STROOPS).padStart(7, "0")}`;
+}
+
+function validTolerance(toleranceBps) {
+  const tolerance = Number(toleranceBps);
+  if (!Number.isInteger(tolerance) || tolerance < 0 || tolerance > 10_000) {
+    throw new Error("Slippage tolerance must be between 0 and 100 percent.");
+  }
+  return BigInt(tolerance);
+}
+
+/** Calculate the quote bound using integer stroops, rounding conservatively. */
+export function pathPaymentBoundFromQuote({
+  mode,
+  sourceAmount,
+  destinationAmount,
+  toleranceBps,
+} = {}) {
+  const tolerance = validTolerance(toleranceBps);
+  if (mode === "strictSend") {
+    const destination = amountToStroops(
+      destinationAmount,
+      "Quoted destination amount"
+    );
+    const minimum = (destination * (BASIS_POINTS - tolerance)) / BASIS_POINTS;
+    if (minimum === 0n) {
+      throw new Error("Slippage tolerance makes the minimum received amount zero.");
+    }
+    return formatStroops(minimum);
+  }
+  if (mode === "strictReceive") {
+    const source = amountToStroops(sourceAmount, "Quoted source amount");
+    const maximum =
+      (source * (BASIS_POINTS + tolerance) + BASIS_POINTS - 1n) / BASIS_POINTS;
+    return formatStroops(maximum);
+  }
+  throw new Error(`Unsupported path payment mode: ${mode}`);
+}
+
+export function isPathQuoteFresh(quote, now = Date.now(), maxAgeMs = 30_000) {
+  return (
+    Number.isFinite(quote?.fetchedAt) &&
+    quote.fetchedAt <= now &&
+    now - quote.fetchedAt <= maxAgeMs
+  );
+}
+
+export function isPathQuoteWithinBound(mode, quote, bound) {
+  const boundStroops = amountToStroops(bound, "Payment bound");
+  if (mode === "strictSend") {
+    return (
+      amountToStroops(quote?.destinationAmount, "Quoted destination amount") >=
+      boundStroops
+    );
+  }
+  if (mode === "strictReceive") {
+    return (
+      amountToStroops(quote?.sourceAmount, "Quoted source amount") <=
+      boundStroops
+    );
+  }
+  throw new Error(`Unsupported path payment mode: ${mode}`);
+}
+
+/** Order by best effective rate, then by the fewest intermediate hops. */
+export function comparePathQuotes(left, right, mode) {
+  const leftSource = amountToStroops(left.sourceAmount, "Quoted source amount");
+  const rightSource = amountToStroops(right.sourceAmount, "Quoted source amount");
+  const leftDestination = amountToStroops(
+    left.destinationAmount,
+    "Quoted destination amount"
+  );
+  const rightDestination = amountToStroops(
+    right.destinationAmount,
+    "Quoted destination amount"
+  );
+
+  const rateOrder =
+    mode === "strictSend"
+      ? rightDestination * leftSource - leftDestination * rightSource
+      : leftSource * rightDestination - rightSource * leftDestination;
+  if (rateOrder !== 0n) return rateOrder < 0n ? -1 : 1;
+  return left.path.length - right.path.length;
+}
+
 /**
  * Normalize an amount string to the 7-decimal fixed-point format
  * used by Stellar (stroop precision).

@@ -217,6 +217,37 @@ export async function fetchAccountsViaHorizon(addresses, horizonUrl, options = {
   }));
 }
 
+/**
+ * Read an account's reconstructed balance history from the backend.
+ *
+ * `params` carries `asset`, `from`, `to`, `interval` (`day` or `hour`) and
+ * optional `events`/`includeEvents`. The backend validates every value.
+ */
+export async function fetchBalanceHistory(
+  publicKey,
+  params = {},
+  networkOrOptions = {},
+  options = {}
+) {
+  const network = networkParam(networkOrOptions);
+  const query = new URLSearchParams();
+  if (params.asset != null && params.asset !== "") query.set("asset", String(params.asset));
+  if (params.from != null && params.from !== "") query.set("from", String(params.from));
+  if (params.to != null && params.to !== "") query.set("to", String(params.to));
+  if (params.interval != null && params.interval !== "") query.set("interval", String(params.interval));
+  if (params.events === true || params.includeEvents === true) query.set("events", "true");
+  if (network != null) query.set("network", network);
+
+  const url = `${API_BASE}/api/account/${publicKey}/balance-history` +
+    (query.toString() ? `?${query.toString()}` : "");
+  const res = options.signal
+    ? await fetch(url, { signal: options.signal })
+    : await fetch(url);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || "Balance history fetch failed");
+  return data;
+}
+
 export async function fetchPaymentsViaApi(publicKey, limit = 15, cursor, networkOrOptions = {}, options = {}) {
   const network = networkParam(networkOrOptions);
 

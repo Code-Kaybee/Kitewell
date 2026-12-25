@@ -81,6 +81,34 @@ export function createScriptedNetwork() {
         return json({ network: "TESTNET", passphrase: fixtures.passphrase,
           contract: { kitewell: fixtures.contractId } });
       }
+      const historyMatch = url.pathname.match(/^\/api\/account\/([^/]+)\/balance-history$/);
+      if (historyMatch) {
+        const address = decodeURIComponent(historyMatch[1]);
+        const state = accounts.get(address);
+        const balance = state ? state.xlm.toFixed(7) : "0.0000000";
+        const asset = url.searchParams.get("asset") || "native";
+        const to = url.searchParams.get("to") || new Date().toISOString();
+        const from = url.searchParams.get("from") || new Date(Date.parse(to) - 7 * 24 * 3600 * 1000).toISOString();
+        const point = { ledger: 1000, closedAt: to, balance };
+        return json({
+          address,
+          asset,
+          interval: url.searchParams.get("interval") || "day",
+          from,
+          to,
+          currentBalance: balance,
+          currentLedger: 1000,
+          points: [point],
+          series: [point],
+          earliestTrustworthy: point,
+          gap: null,
+          truncated: false,
+          pagesWalked: 0,
+          maxPages: 10,
+          warning: null,
+          ...(url.searchParams.get("events") === "true" ? { events: [], changes: [] } : {}),
+        });
+      }
       const accountMatch = url.pathname.match(/^\/api\/account\/([^/]+)$/);
       if (accountMatch) {
         const body = account(accountMatch[1]);

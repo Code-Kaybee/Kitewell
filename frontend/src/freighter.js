@@ -34,6 +34,7 @@ import {
 } from "./stellar";
 import { getTransactionFailure } from "./horizonErrorParse";
 import { formatTrustlineLimit } from "./trustlineLimitFormat";
+import { toStroops } from "./amountFormat";
 import {
   parseSimulationAuthorizationAddresses,
   parseSimulationFees,
@@ -53,7 +54,13 @@ import {
   buildSacTransferTx,
   deriveAssetContractId,
 } from "./assetContract";
-import { rememberSignedSubmission } from "./inflightStore";
+import { getInflightStore, rememberSignedSubmission } from "./inflightStore";
+import {
+  calculateFeeBumpPricing,
+  innerTransactionOf,
+  transactionFeeComponents,
+  transactionFeeRate,
+} from "./feeBumpPricing";
 
 /** Record a signed envelope with the captured Lab network. */
 function rememberSubmission(signedTx, meta = {}) {
@@ -2309,6 +2316,7 @@ export async function pathPaymentWithFreighter({
   destMin,
   sendMax,
   path = "",
+  timeoutSeconds = 60,
 } = {}) {
   if (mode !== "strictSend" && mode !== "strictReceive") {
     throw new Error(`Unsupported path payment mode: ${mode}`);
@@ -2353,7 +2361,9 @@ export async function pathPaymentWithFreighter({
 
   // Load the account immediately before building so a stale sequence is refused.
   const sourceAccount = await loadClassicSource(publicKey);
-  const transaction = buildClassic(sourceAccount, [operation]);
+  const transaction = buildClassic(sourceAccount, [operation], {
+    timeout: timeoutSeconds,
+  });
 
   return signAndSubmit(transaction, publicKey);
 }
@@ -2508,27 +2518,130 @@ export function inspectInnerEnvelope(innerXdr) {
     source: transaction.source,
     fee: transaction.fee,
     operationCount: transaction.operations.length,
+    ...transactionFeeComponents(transaction),
+    maxTime: transaction.timeBounds?.maxTime ?? null,
+    hash: Buffer.from(transaction.hash()).toString("hex"),
   };
 }
 
-export async function feeBumpInnerEnvelopeWithFreighter(publicKey, innerXdr, feePerOperation) {
+export async function feeBumpInnerEnvelopeWithFreighter(
+  publicKey,
+  innerXdr,
+  feePerOperation,
+  { feeStats = null, previousFeePerOperation = null } = {}
+) {
   if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
     throw new Error("Connect a valid Freighter address first.");
   }
-  if (!/^\d+$/.test(String(feePerOperation ?? "").trim()) || BigInt(feePerOperation) <= 0n) {
+  const { transaction: inner, maxTime, ...details } = inspectInnerEnvelope(innerXdr);
+  const maxTimeSeconds = Number(maxTime);
+  if (Number.isFinite(maxTimeSeconds) && maxTimeSeconds > 0 &&
+      maxTimeSeconds <= Math.floor(Date.now() / 1000)) {
+    throw new Error("The inner transaction's time bounds have expired; it can no longer be applied.");
+  }
+
+  const innerHash = Buffer.from(inner.hash()).toString("hex");
+  const storedPreviousRate = getInflightStore().getPreviousFeeBumpRate(innerHash);
+  const previousRate = [previousFeePerOperation, storedPreviousRate]
+    .filter((rate) => rate != null)
+    .map(BigInt)
+    .reduce((highest, rate) => rate > highest ? rate : highest, 0n);
+  const pricing = calculateFeeBumpPricing({
+    innerFee: details.innerFee,
+    resourceFee: details.resourceFee,
+    operationCount: details.operationCount,
+    feeStats,
+    baseFee: feeStats?.baseFee,
+    previousFeePerOperation: previousRate > 0n ? previousRate.toString() : null,
+  });
+  const feeText = String(feePerOperation ?? pricing.recommendedFeePerOperation).trim();
+  if (!/^\d+$/.test(feeText) || BigInt(feeText) <= 0n) {
     throw new Error("Fee per operation must be greater than zero.");
   }
-  const { transaction: inner } = inspectInnerEnvelope(innerXdr);
+  if (BigInt(feeText) < BigInt(pricing.minimumFeePerOperation)) {
+    throw new Error(
+      `Fee per operation must be at least ${pricing.minimumFeePerOperation} stroops; this transaction requires a minimum outer fee of ${pricing.minimumOuterFee} stroops.`
+    );
+  }
+
   const feeBump = buildClassicFeeBump(
     publicKey,
-    String(feePerOperation).trim(),
+    feeText,
     inner,
     currentPassphrase()
   );
-  return signAndSubmit(feeBump, publicKey, {
-    label: "feeBump",
-    bypassCoordinator: inner.source !== publicKey,
-  });
+  const requiredBalance = BigInt(feeBump.fee);
+  const feeSourceAccount = await getServer().loadAccount(publicKey);
+  const nativeBalance = feeSourceAccount.balances?.find(
+    (balance) => balance.asset_type === "native"
+  )?.balance;
+  if (nativeBalance == null) {
+    throw new Error("Could not verify the fee source's available XLM balance.");
+  }
+  const availableBalance = toStroops(String(nativeBalance));
+  if (availableBalance < requiredBalance) {
+    throw new Error(
+      `Insufficient XLM balance for the fee bump. Required: ${requiredBalance} stroops; available: ${availableBalance} stroops.`
+    );
+  }
+
+  try {
+    const result = await signAndSubmit(feeBump, publicKey, {
+      label: "feeBump",
+      bypassCoordinator: true,
+      feeBumpInnerHash: innerHash,
+      feeBumpFeePerOperation: feeText,
+    });
+    getInflightStore().linkFeeBump(innerHash, result.hash);
+    return {
+      ...result,
+      hash: result.hash,
+      innerHash,
+      outerHash: result.hash,
+      feePerOperation: feeText,
+      totalFee: feeBump.fee,
+    };
+  } catch (error) {
+    if (getTransactionFailure(error)?.transactionCode !== "tx_fee_bump_inner_success") {
+      throw error;
+    }
+    const store = getInflightStore();
+    store.updateState(innerHash, "success");
+    store.updateState(Buffer.from(feeBump.hash()).toString("hex"), "failed");
+    return {
+      hash: innerHash,
+      innerHash,
+      outerHash: null,
+      feePerOperation: feeText,
+      alreadyApplied: true,
+    };
+  }
+}
+
+export async function speedUpTransactionWithFreighter(publicKey, envelopeXdr, feeStats = null) {
+  if (!envelopeXdr || !String(envelopeXdr).trim()) {
+    throw new Error("The signed inner envelope is not available. Enable envelope retention before submitting transactions.");
+  }
+  let envelope;
+  try {
+    envelope = StellarSdk.TransactionBuilder.fromXDR(
+      String(envelopeXdr).trim(),
+      currentPassphrase()
+    );
+  } catch {
+    throw new Error("The stored transaction envelope could not be read for the selected network.");
+  }
+  const inner = innerTransactionOf(envelope);
+  let previousFeePerOperation = null;
+  if (envelope instanceof StellarSdk.FeeBumpTransaction) {
+    previousFeePerOperation = transactionFeeRate(envelope);
+  }
+  return feeBumpInnerEnvelopeWithFreighter(
+    publicKey,
+    inner.toXDR(),
+    null,
+    { feeStats, previousFeePerOperation }
+  );
 }
 
 export async function sponsorSignedInner(publicKey, innerXdr) {

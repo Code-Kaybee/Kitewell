@@ -54,6 +54,7 @@ describe("getFeeStats", () => {
       mode: "250",
       p10: "120",
       p99: "9000",
+      baseFee: "100",
       lastLedger: "12345",
     });
   });
@@ -68,6 +69,7 @@ describe("getFeeStats", () => {
       mode: "200",
       p10: "100",
       p99: "100",
+      baseFee: "100",
       lastLedger: null,
     });
   });

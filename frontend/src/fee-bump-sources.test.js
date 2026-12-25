@@ -74,7 +74,8 @@ function payment(id, transaction) {
   };
 }
 
-const render = (tx) => renderToStaticMarkup(createElement(TransactionSources, { tx }));
+const render = (tx, explorerTxUrl) =>
+  renderToStaticMarkup(createElement(TransactionSources, { tx, explorerTxUrl }));
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -125,6 +126,8 @@ describe("history row sources", () => {
       fee_bumped: true,
       fee_account: OUTER,
       source_account: INNER,
+      outer_hash: "outer-hash",
+      inner_hash: "inner-hash",
     });
     expect(formatHistoryFee(records[0])).toBe(
       "Outer fee paid 0.00004 XLM · fee-bumped · 1 operation"
@@ -152,6 +155,19 @@ describe("history row sources", () => {
     expect(html).toContain(`title="${INNER}"`);
     expect(html).toContain(`aria-label="Copy outer source (paid the fee) ${OUTER}"`);
     expect(html).toContain(`aria-label="Copy inner source ${INNER}"`);
+  });
+
+  it("links both transaction hashes for a fee-bumped history row", async () => {
+    paymentsCallMock.mockResolvedValue({
+      records: [payment("p1", FEE_BUMP_TX)],
+    });
+    const { records } = await getTransactions("GTEST");
+    const html = render(records[0], (hash) => `/tx/${hash}`);
+
+    expect(html).toContain('href="/tx/inner-hash"');
+    expect(html).toContain("Inner transaction ↗");
+    expect(html).toContain('href="/tx/outer-hash"');
+    expect(html).toContain("Outer fee-bump transaction ↗");
   });
 
   it("renders one source and no outer source for a normal payment", () => {

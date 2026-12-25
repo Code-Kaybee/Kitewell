@@ -1,0 +1,18 @@
+{
+  "advisories": [
+    {
+      "ecosystem": "cargo",
+      "id": "RUSTSEC-2026-0387",
+      "package": "crypto-bigint",
+      "expires": "2027-01-23",
+      "reason": "Soroban SDK 28.0.0-rc.2 locks elliptic-curve 0.13.8 to crypto-bigint 0.5.5; no compatible patched 0.5 release exists. Reassess when upgrading the SDK dependency line."
+    },
+    {
+      "ecosystem": "cargo",
+      "id": "RUSTSEC-2026-0620",
+      "package": "curve25519-dalek",
+      "expires": "2027-01-23",
+      "reason": "Soroban SDK 28.0.0-rc.2 locks ed25519-dalek 2.2.0 to curve25519-dalek 4.1.3. The compatible 5.x copy is already updated to 5.1.0; reassess the 4.x path with an SDK dependency upgrade."
+    }
+  ]
+}

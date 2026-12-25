@@ -37,9 +37,10 @@ function SourceAddress({ label, address }) {
  * source and no outer one. Each address can be copied.
  *
  * @param {{ tx: { fee_bumped?: boolean, fee_account?: string|null,
- *   source_account?: string|null } }} props A mapped history record.
+ *   source_account?: string|null, inner_hash?: string|null, outer_hash?: string|null },
+ *   explorerTxUrl?: (hash: string) => string }} props A mapped history record.
  */
-export function TransactionSources({ tx }) {
+export function TransactionSources({ tx, explorerTxUrl }) {
   if (tx?.fee_bumped === true) {
     return (
       <div className="tx-item__addr muted tx-item__sources">
@@ -52,6 +53,28 @@ export function TransactionSources({ tx }) {
           <SourceAddress label="Inner source" address={tx.source_account} />
         ) : (
           <span>The inner transaction could not be read.</span>
+        )}
+        {tx.inner_hash && explorerTxUrl && (
+          <a
+            href={explorerTxUrl(tx.inner_hash)}
+            target="_blank"
+            rel="noreferrer"
+            className="tx-item__link"
+            onClick={(event) => event.stopPropagation()}
+          >
+            Inner transaction ↗
+          </a>
+        )}
+        {tx.outer_hash && explorerTxUrl && (
+          <a
+            href={explorerTxUrl(tx.outer_hash)}
+            target="_blank"
+            rel="noreferrer"
+            className="tx-item__link"
+            onClick={(event) => event.stopPropagation()}
+          >
+            Outer fee-bump transaction ↗
+          </a>
         )}
       </div>
     );

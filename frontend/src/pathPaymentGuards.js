@@ -1,6 +1,6 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { getActiveNetwork } from "./network";
-import { toStroops } from "./amountFormat";
+import { formatStroops, toStroops } from "./amountFormat";
 
 /**
  * Pre-signing checks for the path payment form. They live in their own module so
@@ -24,13 +24,19 @@ export function destinationTrustlineStatus(account, asset) {
   const code = asset.code ?? asset.getCode?.();
   const issuer = asset.issuer ?? asset.getIssuer?.();
   const balances = Array.isArray(account?.balances) ? account.balances : [];
-  const held = balances.some(
+  const holding = balances.find(
     (balance) =>
       balance.asset_code === code &&
       balance.asset_issuer === issuer &&
       balance.asset_type !== "native"
   );
-  return held ? "ok" : "no_trustline";
+  if (!holding) return "no_trustline";
+  if (holding.is_authorized === false) {
+    return holding.is_authorized_to_maintain_liabilities
+      ? "maintain-liabilities"
+      : "unauthorized";
+  }
+  return "ok";
 }
 
 /**
@@ -69,6 +75,13 @@ export async function checkPathPaymentDestination(
       message: `The destination has no trustline for ${destAsset.code}. The payment would fail after signing.`,
     };
   }
+  if (status === "unauthorized" || status === "maintain-liabilities") {
+    return {
+      ok: false,
+      status,
+      message: `The destination trustline for ${destAsset.code} is not authorized to receive payments.`,
+    };
+  }
   return { ok: true, status };
 }
 
@@ -100,6 +113,71 @@ export function validateStrictReceiveCap({ mode, sendMax, quotes } = {}) {
       ok: false,
       message: `The maximum to send (${sendMax}) is below the quote on screen (${amounts.find((a) => toStroops(a) === quoted)}), so this payment cannot succeed.`,
     };
+  }
+  return { ok: true };
+}
+
+export function validatePathPaymentSourceBalance({
+  mode,
+  sendAmount,
+  sendMax,
+  sendAsset,
+  balances,
+  minimumBalanceInStroops = 0n,
+  feeInStroops = 0n,
+} = {}) {
+  const requiredAmount =
+    mode === "strictSend"
+      ? sendAmount
+      : mode === "strictReceive"
+        ? sendMax
+        : null;
+  if (requiredAmount == null) {
+    throw new Error("Path payment mode and send amount are required.");
+  }
+  const isNative = Boolean(sendAsset?.isNative || sendAsset?.type === "native");
+  const balance = (balances ?? []).find((entry) =>
+    isNative
+      ? entry.isNative || entry.type === "native"
+      : entry.code === sendAsset?.code && entry.issuer === sendAsset?.issuer
+  );
+  if (!balance) {
+    return {
+      ok: false,
+      message: "The sending account does not hold the selected source asset.",
+    };
+  }
+
+  const reserve = BigInt(minimumBalanceInStroops);
+  const fee = BigInt(feeInStroops);
+  const available =
+    toStroops(balance.balance ?? "0") -
+    toStroops(balance.sellingLiabilities ?? "0") -
+    (isNative ? reserve : 0n);
+  const required = toStroops(String(requiredAmount)) + (isNative ? fee : 0n);
+  if (available < required) {
+    return {
+      ok: false,
+      message: `Insufficient spendable source balance after liabilities and reserves. Available: ${formatStroops(
+        available > 0n ? available : 0n
+      )}.`,
+    };
+  }
+  if (!isNative && fee > 0n) {
+    const nativeBalance = (balances ?? []).find(
+      (entry) => entry.isNative || entry.type === "native"
+    );
+    const nativeAvailable = nativeBalance
+      ? toStroops(nativeBalance.balance ?? "0") -
+        toStroops(nativeBalance.sellingLiabilities ?? "0") -
+        reserve
+      : 0n;
+    if (nativeAvailable < fee) {
+      return {
+        ok: false,
+        message: "Not enough spendable XLM to cover the path payment fee and reserve.",
+      };
+    }
   }
   return { ok: true };
 }

@@ -7,6 +7,7 @@
  */
 
 import { watchTransactionStatus, TX_WATCH_WINDOW_MS } from "./txStatusWatch";
+import { transactionFeeRate } from "./feeBumpPricing";
 
 export const INFLIGHT_STORAGE_KEY = "kitewell.inflight.v1";
 export const INFLIGHT_ENVELOPE_KEY = "kitewell.inflight.keep-envelopes";
@@ -63,6 +64,18 @@ function normaliseRecord(input, nowMs) {
     operationKinds: Array.isArray(input.operationKinds)
       ? input.operationKinds.map((kind) => String(kind))
       : [],
+    feePerOperation: /^\d+$/.test(String(input.feePerOperation ?? ""))
+      ? String(input.feePerOperation)
+      : null,
+    feeBumpInnerHash: /^[0-9a-f]{64}$/i.test(String(input.feeBumpInnerHash ?? ""))
+      ? String(input.feeBumpInnerHash).toLowerCase()
+      : null,
+    feeBumpFeePerOperation: /^\d+$/.test(String(input.feeBumpFeePerOperation ?? ""))
+      ? String(input.feeBumpFeePerOperation)
+      : null,
+    linkedOuterHash: /^[0-9a-f]{64}$/i.test(String(input.linkedOuterHash ?? ""))
+      ? String(input.linkedOuterHash).toLowerCase()
+      : null,
     fingerprint: String(input.fingerprint || ""),
     deadlineMs: Number.isFinite(Number(input.deadlineMs)) ? Number(input.deadlineMs) : null,
     state,
@@ -200,6 +213,29 @@ export function createInflightStore({
     return keepEnvelopes;
   }
 
+  function getPreviousFeeBumpRate(innerHash) {
+    const target = String(innerHash ?? "").trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(target)) return null;
+    const rates = records
+      .filter((record) => record.feeBumpInnerHash === target)
+      .map((record) => record.feeBumpFeePerOperation)
+      .filter((rate) => rate !== null)
+      .map(BigInt);
+    return rates.length ? rates.reduce((highest, rate) => rate > highest ? rate : highest).toString() : null;
+  }
+
+  function linkFeeBump(innerHash, outerHash) {
+    const inner = String(innerHash ?? "").trim().toLowerCase();
+    const outer = String(outerHash ?? "").trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(inner) || !/^[0-9a-f]{64}$/.test(outer)) return null;
+    const record = records.find((item) => item.hash === inner);
+    if (!record) return null;
+    record.linkedOuterHash = outer;
+    record.updatedAt = now();
+    persist();
+    return { ...record };
+  }
+
   function wantsEnvelopes() {
     return keepEnvelopes;
   }
@@ -223,7 +259,7 @@ export function createInflightStore({
         record.deadlineMs ?? record.createdAt + TX_WATCH_WINDOW_MS;
       try {
         const snapshot = await watch({
-          hash: record.hash,
+          hash: record.linkedOuterHash || record.hash,
           deadlineMs,
           networkPassphrase: record.networkPassphrase,
           networkId: record.networkId,
@@ -252,6 +288,8 @@ export function createInflightStore({
     reloadFromStorage,
     setKeepEnvelopes,
     wantsEnvelopes,
+    getPreviousFeeBumpRate,
+    linkFeeBump,
     listAll: () => records.map((record) => ({ ...record })),
     scopeKey,
   };
@@ -338,6 +376,8 @@ export function rememberSignedSubmission(signedTx, meta = {}) {
     envelopeXdr = null;
   }
 
+  const feePerOperation = transactionFeeRate(signedTx);
+
   return store.recordBeforeSend({
     hash,
     networkPassphrase,
@@ -345,7 +385,10 @@ export function rememberSignedSubmission(signedTx, meta = {}) {
     sourceAccount,
     label,
     operationKinds: operationKinds(signedTx),
+    feePerOperation,
     fingerprint,
+    feeBumpInnerHash: meta.feeBumpInnerHash,
+    feeBumpFeePerOperation: meta.feeBumpFeePerOperation,
     deadlineMs: deadlineMsOf(signedTx),
     envelopeXdr,
   });

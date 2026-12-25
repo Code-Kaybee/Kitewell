@@ -25,5 +25,8 @@
   },
   "devDependencies": {
     "jsdom": "^26.1.0"
+  },
+  "overrides": {
+    "axios": "^1.23.0"
   }
 }

@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import * as StellarSdk from "@stellar/stellar-sdk";
-import { checkPathPaymentDestination, destinationTrustlineStatus, validateStrictReceiveCap } from "./pathPaymentGuards";
+import {
+  checkPathPaymentDestination,
+  destinationTrustlineStatus,
+  validatePathPaymentSourceBalance,
+  validateStrictReceiveCap,
+} from "./pathPaymentGuards";
 
 const DESTINATION = StellarSdk.Keypair.random().publicKey();
 const ISSUER = StellarSdk.Keypair.random().publicKey();
@@ -30,6 +35,27 @@ describe("checkPathPaymentDestination", () => {
       ok: true,
       status: "ok",
     });
+  });
+
+  it("blocks trustlines that are frozen or limited to maintaining liabilities", async () => {
+    for (const flags of [
+      { is_authorized: false, is_authorized_to_maintain_liabilities: false },
+      { is_authorized: false, is_authorized_to_maintain_liabilities: true },
+    ]) {
+      const loadAccount = vi.fn().mockResolvedValue({
+        balances: [
+          {
+            asset_type: "credit_alphanum4",
+            asset_code: "USDC",
+            asset_issuer: ISSUER,
+            ...flags,
+          },
+        ],
+      });
+      expect(
+        await checkPathPaymentDestination(DESTINATION, USDC, loadAccount)
+      ).toMatchObject({ ok: false });
+    }
   });
 
   it("checks the destination asset, not the asset being sent", async () => {
@@ -98,5 +124,62 @@ describe("validateStrictReceiveCap", () => {
 
   it("never compares strict send against the maximum", () => {
     expect(validateStrictReceiveCap({ mode: "strictSend", sendMax: "1", quotes })).toEqual({ ok: true });
+  });
+});
+
+describe("validatePathPaymentSourceBalance", () => {
+  it("checks source balance after selling liabilities", () => {
+    const result = validatePathPaymentSourceBalance({
+      mode: "strictSend",
+      sendAmount: "9",
+      sendAsset: USDC,
+      balances: [
+        { code: "USDC", issuer: ISSUER, balance: "10", sellingLiabilities: "1" },
+      ],
+    });
+    expect(result).toEqual({ ok: true });
+    expect(
+      validatePathPaymentSourceBalance({
+        mode: "strictSend",
+        sendAmount: "9.0000001",
+        sendAsset: USDC,
+        balances: [
+          { code: "USDC", issuer: ISSUER, balance: "10", sellingLiabilities: "1" },
+        ],
+      }).ok
+    ).toBe(false);
+  });
+
+  it("checks the strict-receive cap, native reserve and fee", () => {
+    const common = {
+      mode: "strictReceive",
+      sendMax: "9",
+      sendAsset: { isNative: true },
+      minimumBalanceInStroops: 1_000_000n,
+      feeInStroops: 100n,
+      balances: [{ isNative: true, balance: "10", sellingLiabilities: "0" }],
+    };
+    expect(validatePathPaymentSourceBalance(common)).toEqual({ ok: true });
+    expect(
+      validatePathPaymentSourceBalance({
+        ...common,
+        sendMax: "9.8999901",
+      }).ok
+    ).toBe(false);
+  });
+
+  it("requires native fee funds for a credit-asset path payment", () => {
+    const result = validatePathPaymentSourceBalance({
+      mode: "strictSend",
+      sendAmount: "2",
+      sendAsset: USDC,
+      feeInStroops: 100n,
+      balances: [
+        { code: "USDC", issuer: ISSUER, balance: "2", sellingLiabilities: "0" },
+        { isNative: true, balance: "0.0000099", sellingLiabilities: "0" },
+      ],
+    });
+    expect(result.ok).toBe(false);
+    expect(result.message).toMatch(/XLM/);
   });
 });
