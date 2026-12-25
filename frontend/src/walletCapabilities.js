@@ -5,7 +5,7 @@ import { WalletError } from "./walletErrors";
  * lacks is disabled with an explanation instead of failing at sign time.
  *
  * Sources: the APIs of `@stellar/freighter-api`, `@albedo-link/intent`,
- * `@creit.tech/xbull-wallet-connect`, `@lobstrco/signer-extension-api`,
+ * the xBull browser extension, `@lobstrco/signer-extension-api`,
  * `@ledgerhq/hw-app-str` and the `stellar_signXDR` WalletConnect method.
  */
 export const CAPABILITY = Object.freeze({
