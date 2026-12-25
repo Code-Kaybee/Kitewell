@@ -31,6 +31,7 @@
   },
   "overrides": {
     "axios": "^1.23.0",
+    "body-parser": "^2.4.0",
     "@stellar/stellar-sdk": {
       ".": "^16.4.1",
       "axios": "^1.23.0"
