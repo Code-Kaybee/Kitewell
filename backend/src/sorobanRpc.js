@@ -34,6 +34,8 @@ export function createSorobanRpcClient({ rpcUrl, passphrase, server } = {}) {
     getLedgerEntries: (...keys) => rpc.getLedgerEntries(...keys),
     getLatestLedger: () => rpc.getLatestLedger(),
     getEvents: (request) => rpc.getEvents(request),
+    sendTransaction: (transaction) => rpc.sendTransaction(transaction),
+    getTransaction: (hash) => rpc.getTransaction(hash),
   };
 }
 

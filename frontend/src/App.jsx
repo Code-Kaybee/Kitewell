@@ -255,6 +255,8 @@ import MultisigCosignPanel from "./MultisigCosignPanel";
 import { watchWallet } from "./walletAdapter";
 import LabAdminPanel from "./LabAdminPanel";
 import { completeWebAuthChallenge } from "./sep10WebAuth";
+import { signInToBackend, signOutFromBackend } from "./backendAuth";
+import { getSubmitMode, setSubmitMode } from "./submitModeSetting";
 import { loadIssuerCurrencyList } from "./issuerToml";
 import {
   buildStellarTomlFragment,
@@ -662,6 +664,9 @@ export default function App() {
   const [webAuthForm, setWebAuthForm] = useState({ endpoint: "", serverAccount: "" });
   const [webAuthResult, setWebAuthResult] = useState(null);
   const [webAuthError, setWebAuthError] = useState(null);
+  const [backendSession, setBackendSession] = useState(null);
+  const [backendAuthError, setBackendAuthError] = useState(null);
+  const [submitMode, setSubmitModeState] = useState(() => getSubmitMode());
   const [issuerInput, setIssuerInput] = useState("");
   const [issuerResult, setIssuerResult] = useState(null);
   const [issuerError, setIssuerError] = useState(null);
@@ -1723,6 +1728,8 @@ export default function App() {
   };
 
   const handleDisconnect = () => {
+    void signOutFromBackend();
+    setBackendSession(null);
     if (publicKey) streamManager.closeAccount(publicKey);
     paymentStream.stop("disconnect");
     setStreamedPayments([]);
@@ -3595,6 +3602,7 @@ export default function App() {
       watchTransactionStatus({
         hash,
         networkId,
+        useBackend: true,
         clock: ledgerClock,
         onUpdate: (snapshot) => {
           if (watchTokenRef.current !== token) return;
@@ -3647,6 +3655,40 @@ export default function App() {
     } finally {
       setLoading("");
     }
+  };
+
+  // Clear the in-memory backend token when the wallet account or network changes.
+  useEffect(() => {
+    void signOutFromBackend();
+    setBackendSession(null);
+    setBackendAuthError(null);
+  }, [publicKey, networkId]);
+
+  const handleBackendSignIn = async () => {
+    if (!publicKey) return showToast("Connect a wallet first.", "error");
+    setLoading("backendAuth");
+    setBackendAuthError(null);
+    try {
+      const result = await signInToBackend({
+        account: publicKey,
+        networkId,
+        networkPassphrase: activeNetwork.passphrase,
+        sign: (unsignedXdr) => signChallengeWithFreighter(unsignedXdr, publicKey),
+      });
+      setBackendSession(result.session);
+      showToast("Signed in to the backend.");
+    } catch (err) {
+      setBackendAuthError(err.message || "Backend sign-in failed.");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleBackendSignOut = async () => {
+    await signOutFromBackend();
+    setBackendSession(null);
+    setBackendAuthError(null);
+    showToast("Signed out of the backend.");
   };
 
   // Issue #511: an issuer account resolves to its home domain first, so the
@@ -8655,7 +8697,7 @@ export default function App() {
                   operation will appear here.
                 </p>
               )}
-              <TransactionHashLookup key={networkId} />
+              <TransactionHashLookup key={networkId} networkId={networkId} />
             </div>
           )}
 
@@ -11092,6 +11134,71 @@ export default function App() {
                 what the returned session says. The session lives in this panel only — it is
                 never stored.
               </p>
+
+              <div className="info-box">
+                <span className="eyebrow">Backend session</span>
+                <p className="muted">
+                  Sign in to the Kitewell backend with a SEP-10 challenge. The token stays in
+                  memory only and is cleared on disconnect, account change and network change.
+                </p>
+                {backendSession ? (
+                  <>
+                    <div className="metadata-grid">
+                      <div>
+                        <span className="metadata-label">Subject</span>
+                        <span className="metadata-value">{shortenAddress(backendSession.subject)}</span>
+                      </div>
+                      <div>
+                        <span className="metadata-label">Expires</span>
+                        <span className="metadata-value">
+                          {formatCreatedAt(backendSession.expiresAtMs) ?? "—"}
+                        </span>
+                      </div>
+                    </div>
+                    <button
+                      className="btn btn--secondary"
+                      type="button"
+                      onClick={handleBackendSignOut}
+                    >
+                      Sign out of backend
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    className="btn btn--primary"
+                    type="button"
+                    disabled={loading === "backendAuth" || requireWallet}
+                    onClick={handleBackendSignIn}
+                  >
+                    {loading === "backendAuth" ? "Signing in…" : "Sign in to the backend"}
+                  </button>
+                )}
+                {backendAuthError && <p className="muted" role="alert">{backendAuthError}</p>}
+                <label className="label" htmlFor="submit-mode">
+                  Transaction submission
+                </label>
+                <select
+                  id="submit-mode"
+                  className="input"
+                  value={submitMode}
+                  onChange={(event) => {
+                    const next = setSubmitMode(event.target.value);
+                    setSubmitModeState(next);
+                    showToast(
+                      next === "backend"
+                        ? "Submissions go through the backend."
+                        : "Submissions go directly to the network."
+                    );
+                  }}
+                >
+                  <option value="direct">Direct to Horizon / Soroban RPC (default)</option>
+                  <option value="backend">Through the backend (idempotent, durable)</option>
+                </select>
+                <p className="muted">
+                  Falls back to direct submission when the backend is unreachable before the
+                  request is accepted.
+                </p>
+              </div>
 
               <form className="form" onSubmit={handleWebAuth}>
                 <label className="label" htmlFor="webauth-endpoint">

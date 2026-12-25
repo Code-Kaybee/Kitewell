@@ -1,6 +1,7 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { getActiveNetwork, getActiveNetworkId } from "./network";
 import { buildTransactionExplorerUrl } from "./explorerLink";
+import { fetchTransactionStatus } from "./api";
 
 /**
  * Follow a submitted transaction until the network settles it.
@@ -100,6 +101,26 @@ function isMissing(error) {
   return error instanceof StellarSdk.NotFoundError || error?.response?.status === 404;
 }
 
+/**
+ * Backend-backed status loader: long-polls `GET /api/transactions/:hash` and
+ * returns the normalised backend payload. Throws an error with
+ * `backendUnavailable = true` when the backend cannot be reached so the watch
+ * can fall back to direct Horizon reads.
+ *
+ * @param {string} hash Transaction hash.
+ * @param {object} [options]
+ * @param {string} [options.networkId] Network id sent to the backend.
+ * @param {number} [options.waitSeconds] Server-side long-poll bound.
+ * @param {typeof fetch} [options.fetchFn] Injectable fetch for tests.
+ */
+export function loadTransactionStatusViaBackend(hash, options = {}) {
+  return fetchTransactionStatus(normaliseTxHash(hash), {
+    network: options.networkId ?? getActiveNetworkId(),
+    waitSeconds: options.waitSeconds,
+    signal: options.signal,
+  });
+}
+
 /** One readable clause out of whatever Horizon or a transport threw. */
 function reason(error) {
   const text = String(error?.message ?? error ?? "")
@@ -192,6 +213,10 @@ function ledgerWake(clock, { setTimeoutFn, clearTimeoutFn, nowMs }) {
  * @param {object} options
  * @param {string} options.hash Transaction to follow.
  * @param {(hash: string) => Promise<object>} [options.loadTransaction] Horizon read.
+ * @param {boolean} [options.useBackend] Use the backend long-poll loader first
+ *   and fall back to the Horizon loader when the backend is unreachable.
+ * @param {(hash: string) => Promise<object>} [options.loadBackendStatus]
+ *   Override the backend loader (tests).
  * @param {number} [options.deadlineMs] Absolute stop time; wins over `envelopeXdr`.
  * @param {string} [options.envelopeXdr] Envelope to read the max time from.
  * @param {number} [options.windowMs] Watch length when no max time is known.
@@ -213,6 +238,8 @@ function ledgerWake(clock, { setTimeoutFn, clearTimeoutFn, nowMs }) {
 export async function watchTransactionStatus({
   hash,
   loadTransaction = (value) => readServer().transactions().transaction(value).call(),
+  useBackend = false,
+  loadBackendStatus = null,
   deadlineMs = null,
   envelopeXdr = null,
   windowMs = TX_WATCH_WINDOW_MS,
@@ -246,11 +273,63 @@ export async function watchTransactionStatus({
     clearTimeoutFn,
     nowMs,
   });
+  let backendLoader = useBackend ? (loadBackendStatus ?? ((value) => {
+    const remainingSec = Math.max(1, Math.min(20, Math.ceil((deadline - nowMs()) / 1000)));
+    return loadTransactionStatusViaBackend(value, {
+      networkId,
+      waitSeconds: remainingSec,
+    });
+  })) : null;
+
   let attempts = 0;
   try {
     for (;;) {
-      attempts += 1;
       let record = null;
+
+      if (backendLoader) {
+        try {
+          const payload = await backendLoader(txHash);
+          attempts += 1;
+          const raw = String(payload?.status ?? "").toLowerCase();
+          let status = "pending";
+          if (raw === "success" || raw === "failed" || raw === "expired") status = raw;
+          else if (raw === "pending" || raw === "unknown") status = "pending";
+          else status = "pending";
+          if (status === "pending" && nowMs() >= deadline) status = "expired";
+          const codes = payload?.resultCodes ?? {};
+          const snapshot = {
+            hash: txHash,
+            explorerUrl,
+            attempts,
+            status,
+            code: codes.transaction ?? null,
+            operationCodes: Array.isArray(codes.operations) ? codes.operations : [],
+          };
+          onUpdate?.(snapshot);
+          if (snapshot.status !== "pending") return snapshot;
+          // The backend long-poll already waited; keep watching until final.
+          if (nowMs() >= deadline) {
+            const expired = { ...snapshot, status: "expired", code: null, operationCodes: [] };
+            onUpdate?.(expired);
+            return expired;
+          }
+          if (payload?.status === "unknown") {
+            // Unknown is not cached by the backend; wait one interval before
+            // asking again so the loop cannot spin.
+            if (wake) await wake.wait(deadline);
+            else await sleep(intervalMs);
+          }
+          continue;
+        } catch (error) {
+          if (error?.backendUnavailable) {
+            backendLoader = null;
+          } else {
+            throw error;
+          }
+        }
+      }
+
+      attempts += 1;
       try {
         record = await loadTransaction(txHash);
       } catch (error) {

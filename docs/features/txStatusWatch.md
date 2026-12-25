@@ -101,3 +101,31 @@ in `tx-status-watch-poll.test.js`. `tx-status-watch-flow.test.js` stubs the
 call builder the way Horizon's does — the record only arrives from `.call()` —
 so a default loader that forgets to call it reads nothing and the test fails.
 Run with `npm test -w frontend`.
+
+## Backend-backed status loader
+
+`watchTransactionStatus` accepts `useBackend: true` (and an injectable
+`loadBackendStatus` for tests). With it, each read long-polls
+`GET /api/transactions/:hash?network=…&wait=…` through
+`fetchTransactionStatus` and keeps the same snapshot shape (`hash`,
+`explorerUrl`, `attempts`, `status`, `code`, `operationCodes`). Backend
+statuses map as: `success`, `failed` and `expired` stay as-is; `pending` and
+`unknown` are reported as `pending` until the watch deadline, which ends the
+watch with `expired`.
+
+When the backend is unreachable (transport error, `404`/`405`, or
+`502`/`503`/`504`), the error carries `backendUnavailable = true` and the watch
+falls back to its direct Horizon loader for the rest of the run. Any other
+backend error (for example `400` invalid hash) stops the watch without a
+fallback. `loadTransactionStatusViaBackend(hash, { networkId, waitSeconds })`
+exposes the backend loader directly.
+
+Soroban invoke helpers accept a `statusLoader(hash)` option (for example
+`(hash) => fetchTransactionStatus(hash, { waitSeconds: 10 })`):
+
+- `createKitewellClient({ statusLoader })` and the fifth `invoke` argument;
+- `prepareSignSubmit(transaction, publicKey, label, { statusLoader })`.
+
+A loader may return either the normalised backend shape (`{ status: "success" }`)
+or the RPC shape; lowercase statuses are normalised to `SUCCESS` / `FAILED`
+before the existing confirmation flow runs.

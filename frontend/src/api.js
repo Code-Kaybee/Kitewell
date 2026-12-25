@@ -1,5 +1,14 @@
 import { getActiveNetworkId } from "./network";
 import { API_BASE } from "./config";
+import { getBackendToken } from "./backendSessionStore";
+
+/** Fetch a Kitewell backend URL, attaching the in-memory bearer token when present. */
+async function backendFetch(url, options) {
+  const token = getBackendToken();
+  if (!token) return options === undefined ? fetch(url) : fetch(url, options);
+  const headers = { ...(options?.headers || {}), Authorization: `Bearer ${token}` };
+  return fetch(url, { ...options, headers });
+}
 
 /**
  * Build the network query parameter for backend calls.
@@ -24,7 +33,7 @@ export function networkParam(networkOrOptions) {
 /** Network configuration for `network`, or for the server's own when omitted. */
 export async function fetchNetworkInfo(network) {
   const query = network ? `?${new URLSearchParams({ network })}` : "";
-  const res = await fetch(`${API_BASE}/api/network${query}`);
+  const res = await backendFetch(`${API_BASE}/api/network${query}`);
   if (!res.ok) throw new Error("Backend network endpoint failed");
   const data = await res.json();
   if (data && typeof data === "object") data.arrivedAt = Date.now();
@@ -34,14 +43,14 @@ export async function fetchNetworkInfo(network) {
 /** Read the configured registry and the viewer's nickname from the backend. */
 export async function fetchRegistryViaApi(contractId, viewerAddress, network) {
   const query = new URLSearchParams({ network });
-  const res = await fetch(`${API_BASE}/api/registry?${query}`);
+  const res = await backendFetch(`${API_BASE}/api/registry?${query}`);
   const state = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(state.error || "Registry fetch failed");
   if (state.contractId !== contractId) throw new Error("Backend serves another contract");
 
   let builder = null;
   if (viewerAddress) {
-    const builderRes = await fetch(
+    const builderRes = await backendFetch(
       `${API_BASE}/api/registry/builders/${encodeURIComponent(viewerAddress)}?${query}`
     );
     if (builderRes.status !== 404) {
@@ -62,24 +71,24 @@ export async function fetchRegistryViaApi(contractId, viewerAddress, network) {
 }
 
 export async function fetchHealth() {
-  const res = await fetch(`${API_BASE}/health`);
+  const res = await backendFetch(`${API_BASE}/health`);
   if (!res.ok) throw new Error("Backend health check failed");
   return res.json();
 }
 
 /** Open a short lived wallet session and submit an already signed inner envelope. */
 export async function requestSponsoredFeeBump(publicKey, innerXdr, network, signChallenge, { submit = true } = {}) {
-  const challengeResponse = await fetch(`${API_BASE}/api/sponsor/challenge/${encodeURIComponent(publicKey)}`);
+  const challengeResponse = await backendFetch(`${API_BASE}/api/sponsor/challenge/${encodeURIComponent(publicKey)}`);
   const challenge = await challengeResponse.json().catch(() => ({}));
   if (!challengeResponse.ok) throw new Error(challenge.error || "Sponsorship is unavailable.");
   const signedChallenge = await signChallenge(challenge.xdr);
-  const sessionResponse = await fetch(`${API_BASE}/api/sponsor/session`, {
+  const sessionResponse = await backendFetch(`${API_BASE}/api/sponsor/session`, {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ id: challenge.id, xdr: signedChallenge }),
   });
   const session = await sessionResponse.json().catch(() => ({}));
   if (!sessionResponse.ok) throw new Error(session.error || "Could not open a sponsor session.");
-  const response = await fetch(`${API_BASE}/api/sponsor/fee-bump`, {
+  const response = await backendFetch(`${API_BASE}/api/sponsor/fee-bump`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${session.token}` },
     body: JSON.stringify({ innerXdr, network, submit }),
@@ -110,8 +119,8 @@ export async function fetchAccountViaApi(publicKey, network, options = {}) {
   const url = `${API_BASE}/api/account/${publicKey}` +
     (params.toString() ? `?${params.toString()}` : "");
   const res = options.signal
-    ? await fetch(url, { signal: options.signal })
-    : await fetch(url);
+    ? await backendFetch(url, { signal: options.signal })
+    : await backendFetch(url);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || "Account fetch failed");
   if (data && typeof data === "object") data.arrivedAt = Date.now();
@@ -124,7 +133,7 @@ export async function fetchAccountsViaApi(addresses, network, options = {}) {
   const params = new URLSearchParams({ addresses: unique.join(",") });
   if (network != null) params.set("network", network);
 
-  const response = await fetch(`${API_BASE}/api/accounts?${params}`, {
+  const response = await backendFetch(`${API_BASE}/api/accounts?${params}`, {
     ...(options.signal ? { signal: options.signal } : {}),
   });
   if (response.status === 404 || response.status === 405) {
@@ -241,8 +250,8 @@ export async function fetchBalanceHistory(
   const url = `${API_BASE}/api/account/${publicKey}/balance-history` +
     (query.toString() ? `?${query.toString()}` : "");
   const res = options.signal
-    ? await fetch(url, { signal: options.signal })
-    : await fetch(url);
+    ? await backendFetch(url, { signal: options.signal })
+    : await backendFetch(url);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || "Balance history fetch failed");
   return data;
@@ -257,8 +266,8 @@ export async function fetchPaymentsViaApi(publicKey, limit = 15, cursor, network
 
   const url = `${API_BASE}/api/payments/${publicKey}?${params.toString()}`;
   const res = options.signal
-    ? await fetch(url, { signal: options.signal })
-    : await fetch(url);
+    ? await backendFetch(url, { signal: options.signal })
+    : await backendFetch(url);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || "Payments fetch failed");
   return { records: data.records || [], nextCursor: data.nextCursor ?? null };
@@ -339,4 +348,115 @@ export async function fetchHorizonRoot(horizonUrl, { timeoutMs = HORIZON_ROOT_TI
     throw new Error("That URL did not answer like a Horizon server. Nothing was saved.");
   }
   return body;
+}
+
+/**
+ * Submit a signed envelope through the backend's idempotent transaction route.
+ *
+ * Returns the stored record on HTTP 200 (final) or 202 (pending). A transport
+ * failure, or a backend that does not serve the route (404/405) or is
+ * unavailable (502/503/504), marks `error.backendUnreachable = true` so the
+ * caller can fall back to direct submission before the request was accepted.
+ * Any other HTTP response (including a 400 rejection) is final and must not
+ * fall back.
+ */
+export async function submitTransactionViaBackend(
+  envelopeXdr,
+  network = getActiveNetworkId(),
+  { idempotencyKey, signal } = {},
+) {
+  const headers = { "Content-Type": "application/json" };
+  if (idempotencyKey) headers["Idempotency-Key"] = idempotencyKey;
+  let response;
+  try {
+    response = await backendFetch(`${API_BASE}/api/transactions`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ envelopeXdr, network }),
+      ...(signal ? { signal } : {}),
+    });
+  } catch (error) {
+    if (error?.name === "AbortError") throw error;
+    const wrapped = new Error("The backend is unreachable.");
+    wrapped.backendUnreachable = true;
+    wrapped.cause = error;
+    throw wrapped;
+  }
+  if ([404, 405, 502, 503, 504].includes(response.status)) {
+    const unavailable = new Error("The backend submission route is unavailable.");
+    unavailable.backendUnreachable = true;
+    unavailable.status = response.status;
+    throw unavailable;
+  }
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const resultCodes = payload?.error?.resultCodes ?? null;
+    const message =
+      payload?.error?.message ||
+      (typeof payload?.error === "string" ? payload.error : null) ||
+      "The backend rejected the transaction.";
+    const error = new Error(message);
+    error.status = response.status;
+    error.code = payload?.error?.code ?? null;
+    error.resultCodes = resultCodes;
+    error.response = {
+      status: response.status,
+      data: {
+        title: message,
+        detail: message,
+        result_codes: resultCodes ?? undefined,
+        error: payload,
+      },
+    };
+    throw error;
+  }
+  return payload;
+}
+
+/**
+ * Read one normalised transaction status from the backend.
+ *
+ * `options.waitSeconds` long-polls the backend route. Transport failure or an
+ * unavailable route sets `error.backendUnavailable = true` so callers can fall
+ * back to direct Horizon reads.
+ */
+export async function fetchTransactionStatus(
+  hash,
+  { network = getActiveNetworkId(), waitSeconds, signal } = {},
+) {
+  const params = new URLSearchParams();
+  if (network != null) params.set("network", network);
+  if (waitSeconds != null) params.set("wait", String(waitSeconds));
+  const query = params.toString();
+  let response;
+  try {
+    response = await backendFetch(
+      `${API_BASE}/api/transactions/${encodeURIComponent(hash)}${query ? `?${query}` : ""}`,
+      { headers: { Accept: "application/json" }, ...(signal ? { signal } : {}) },
+    );
+  } catch (error) {
+    if (error?.name === "AbortError") throw error;
+    const wrapped = new Error("The backend is unreachable.");
+    wrapped.backendUnavailable = true;
+    wrapped.cause = error;
+    throw wrapped;
+  }
+  if ([404, 405, 502, 503, 504].includes(response.status)) {
+    const unavailable = new Error("The backend status route is unavailable.");
+    unavailable.backendUnavailable = true;
+    unavailable.status = response.status;
+    throw unavailable;
+  }
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const error = new Error(
+      payload?.error?.message ||
+        (typeof payload?.error === "string" ? payload.error : null) ||
+        `The backend answered ${response.status}.`,
+    );
+    error.status = response.status;
+    error.code = payload?.error?.code ?? null;
+    throw error;
+  }
+  return payload;
 }

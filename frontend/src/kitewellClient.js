@@ -7,6 +7,8 @@ import {
   sorobanSimulateError,
 } from "./sorobanErrorDecode";
 import { rememberSignedSubmission } from "./inflightStore";
+import { submitTransactionViaBackend } from "./api";
+import { isBackendSubmitEnabled } from "./submitModeSetting";
 
 /**
  * Generated client for `contracts/kitewell`.
@@ -156,6 +158,8 @@ export function createKitewellClient({
   networkPassphrase,
   rpcUrl,
   server,
+  statusLoader = null,
+  networkId = null,
 } = {}) {
   assertContractId(contractId);
   if (!server && (typeof rpcUrl !== "string" || !rpcUrl.trim())) {
@@ -213,7 +217,7 @@ export function createKitewellClient({
    *   `StellarSdk.Transaction` for the prepared XDR.
    * @returns {Promise<{ hash: string, returnValue: unknown, confirmed: boolean }>}
    */
-  async function invoke(publicKey, method, args, signer) {
+  async function invoke(publicKey, method, args, signer, { statusLoader: invokeStatusLoader = null } = {}) {
     const spec = KITEWELL_CONTRACT_SPEC.methods[method];
     if (!spec || spec.read) {
       throw new Error(`Unknown Kitewell invoke method: ${method}`);
@@ -240,7 +244,26 @@ export function createKitewellClient({
       sourceAccount: publicKey,
       networkPassphrase,
     });
-    const sendResult = await rpc.sendTransaction(signed);
+
+    let sendResult = null;
+    if (isBackendSubmitEnabled() && networkId) {
+      try {
+        const record = await submitTransactionViaBackend(signed.toXDR(), networkId);
+        if (record.state === "failed") {
+          throw new Error(
+            `Contract invoke rejected by the network. Tx hash: ${record.hash}`
+          );
+        }
+        sendResult = {
+          hash: record.hash,
+          status: record.state === "success" ? "SUCCESS" : "PENDING",
+        };
+      } catch (error) {
+        if (!error?.backendUnreachable) throw error;
+        sendResult = null;
+      }
+    }
+    if (!sendResult) sendResult = await rpc.sendTransaction(signed);
 
     if (sendResult.status === "ERROR") {
       const error = new Error(
@@ -259,19 +282,31 @@ export function createKitewellClient({
       throw error;
     }
 
-    // RPC submission is asynchronous: poll getTransaction until applied.
+    // RPC submission is asynchronous: poll getTransaction, or an injected
+    // status loader, until applied.
+    const loader = invokeStatusLoader ?? statusLoader;
     for (let attempt = 0; attempt < POLL_ATTEMPTS; attempt += 1) {
-      const status = await rpc.getTransaction(sendResult.hash);
+      const rawStatus = loader
+        ? await loader(sendResult.hash)
+        : await rpc.getTransaction(sendResult.hash);
+      const status = {
+        ...rawStatus,
+        status: String(rawStatus?.status ?? "").toUpperCase(),
+      };
       if (status.status === "SUCCESS") {
+        const rawValue =
+          status.returnValue ?? status.soroban?.returnValue ?? status.return ?? null;
         return {
           hash: sendResult.hash,
-          returnValue: status.returnValue
-            ? StellarSdk.scValToNative(status.returnValue)
+          returnValue: rawValue
+            ? (typeof rawValue === "object"
+                ? rawValue
+                : StellarSdk.scValToNative(rawValue))
             : null,
           confirmed: true,
         };
       }
-      if (status.status === "FAILED") {
+      if (status.status === "FAILED" || status.status === "ERROR") {
         throw sorobanConfirmError(
           "Contract invoke",
           sendResult.hash,

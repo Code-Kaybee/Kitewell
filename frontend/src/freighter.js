@@ -42,7 +42,8 @@ import {
 import { pageBuilderAddresses } from "./builderDirectory";
 import { createKitewellClient, describeContractError } from "./kitewellClient";
 import { normalizePendingAction } from "./pendingActionRow";
-import { requestSponsoredFeeBump, fetchRegistryViaApi } from "./api";
+import { requestSponsoredFeeBump, fetchRegistryViaApi, submitTransactionViaBackend } from "./api";
+import { isBackendSubmitEnabled } from "./submitModeSetting";
 import {
   buildClassicFeeBump,
   buildClassicTransaction,
@@ -333,6 +334,7 @@ function kitewellClient(contractId, context) {
     contractId,
     networkPassphrase: ctx.passphrase,
     rpcUrl: ctx.rpcUrl,
+    networkId: ctx.id,
   });
 }
 
@@ -424,15 +426,77 @@ export function contractIdFromDeployerAndSalt(
   return StellarSdk.StrKey.encodeContract(StellarSdk.hash(preimage.toXDR()));
 }
 
+/**
+ * Try the backend submission route when the setting is enabled. Returns the
+ * stored record, or null when the backend is unreachable before accepting the
+ * request (so the caller can fall back to direct submission).
+ */
+async function submitEnvelopeThroughBackend(signedTx, networkId = contextFor().id) {
+  if (!isBackendSubmitEnabled()) return null;
+  try {
+    return await submitTransactionViaBackend(
+      typeof signedTx === "string" ? signedTx : signedTx.toXDR(),
+      networkId,
+    );
+  } catch (error) {
+    if (error?.backendUnreachable) return null;
+    throw error;
+  }
+}
+
+/** Convert a stored backend record into a Horizon-shaped submission response. */
+function horizonResponseFromRecord(record) {
+  const codes = record?.resultCodes ?? {};
+  return {
+    hash: record.hash,
+    ledger: record.ledger ?? null,
+    successful:
+      record.state === "success" ? true : record.state === "failed" ? false : undefined,
+    result_codes: {
+      transaction: codes.transaction ?? undefined,
+      operations: codes.operations ?? undefined,
+    },
+  };
+}
+
+/**
+ * Read a Soroban status through an optional status loader, normalising the
+ * lowercase backend statuses to the RPC status names the callers expect.
+ */
+async function readSorobanStatus(hash, statusLoader) {
+  const raw = statusLoader
+    ? await statusLoader(hash)
+    : await sorobanRpc.getTransaction(hash);
+  const status = String(raw?.status ?? "").toUpperCase();
+  return {
+    ...raw,
+    status,
+    returnValue: raw?.returnValue ?? raw?.soroban?.returnValue ?? raw?.return ?? null,
+  };
+}
+
 /** Prepare, sign with Freighter, submit, and poll until the tx is applied. */
-async function prepareSignSubmit(transaction, publicKey, label) {
+async function prepareSignSubmit(transaction, publicKey, label, options = {}) {
   const prepared = await prepareSorobanTransaction(
     (tx) => sorobanRpc.prepareTransaction(tx),
     transaction
   );
   const signedTx = await signWithFreighter(prepared.toXDR(), publicKey);
   rememberSubmission(signedTx, { label, sourceAccount: publicKey });
-  const sendResult = await sorobanRpc.sendTransaction(signedTx);
+
+  const backendRecord = await submitEnvelopeThroughBackend(signedTx);
+  let sendResult;
+  if (backendRecord) {
+    if (backendRecord.state === "failed") {
+      throw new Error(`${label} rejected by the network. Tx hash: ${backendRecord.hash}`);
+    }
+    sendResult = {
+      hash: backendRecord.hash,
+      status: backendRecord.state === "success" ? "SUCCESS" : "PENDING",
+    };
+  } else {
+    sendResult = await sorobanRpc.sendTransaction(signedTx);
+  }
 
   if (sendResult.status === "ERROR") {
     throw new Error(
@@ -440,14 +504,18 @@ async function prepareSignSubmit(transaction, publicKey, label) {
     );
   }
 
-  // RPC submission is asynchronous: poll getTransaction until applied.
+  // RPC submission is asynchronous: poll getTransaction (or an injected status
+  // loader) until applied.
   for (let attempt = 0; attempt < POLL_ATTEMPTS; attempt += 1) {
-    const status = await sorobanRpc.getTransaction(sendResult.hash);
+    const status = await readSorobanStatus(sendResult.hash, options.statusLoader);
     if (status.status === "SUCCESS") {
       return { hash: sendResult.hash, returnValue: status.returnValue ?? null, status };
     }
-    if (status.status === "FAILED") {
+    if (status.status === "FAILED" || status.status === "ERROR") {
       throw sorobanConfirmError(label, sendResult.hash, status);
+    }
+    if (status.status === "EXPIRED") {
+      return { hash: sendResult.hash, returnValue: null, status: null };
     }
     await sleep(POLL_INTERVAL_MS);
   }
@@ -1603,8 +1671,10 @@ async function signAndSubmit(transaction, publicKey, options = {}) {
       networkId: contextFor().id,
       bypassCoordinator,
       sign: (xdr) => signWithFreighter(xdr, publicKey),
-      submit: (signed) => {
+      submit: async (signed) => {
         rememberSubmission(signed, { sourceAccount: publicKey, ...meta });
+        const record = await submitEnvelopeThroughBackend(signed);
+        if (record) return horizonResponseFromRecord(record);
         return getServer().submitTransaction(signed);
       },
       rebuild: bypassCoordinator
@@ -1675,8 +1745,10 @@ async function submitSignedTransaction(signedTx, meta = {}) {
       accountId: accountId || record.sourceAccount,
       networkId: contextFor().id,
       bypassCoordinator,
-      submit: (signed) => {
+      submit: async (signed) => {
         rememberSubmission(signed, record);
+        const backendRecord = await submitEnvelopeThroughBackend(signed);
+        if (backendRecord) return horizonResponseFromRecord(backendRecord);
         return getServer().submitTransaction(signed);
       },
     })
