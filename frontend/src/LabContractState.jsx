@@ -1,4 +1,4 @@
-import { shortenAddress } from "./addressFormat";
+import AddressDisplay from "./AddressDisplay.jsx";
 
 export default function LabContractState({ labState, publicKey }) {
   return (
@@ -28,7 +28,7 @@ export default function LabContractState({ labState, publicKey }) {
         <div>
           <span className="metadata-label">get_admin</span>
           <span className="metadata-value">
-            {labState.admin ? shortenAddress(labState.admin) : "Not set"}
+            {labState.admin ? <AddressDisplay address={labState.admin} /> : "Not set"}
           </span>
         </div>
       </div>

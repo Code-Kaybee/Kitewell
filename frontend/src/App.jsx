@@ -13,11 +13,25 @@ import {
 } from "./contractIdStore.js";
 import { labNetworkKey, loadLabNetwork } from "./labNetwork.js";
 import { createSubmitGuard } from "./submitGuard.js";
-import { loadFeeSetting, saveFeeSetting } from "./feeSetting.js";
+import { getFeeControls, loadFeeSetting, saveFeeSetting } from "./feeSetting.js";
 import { downloadTxLog } from "./txLog.js";
 import TransactionFailureNotice from "./TransactionFailureNotice.jsx";
 import { checkRpcNetworkAgreement } from "./rpcNetworkCheck";
 import ComposePanel from "./ComposePanel";
+import ContactsPanel from "./ContactsPanel.jsx";
+import AddressDisplay from "./AddressDisplay.jsx";
+import LookalikeConfirmation from "./LookalikeConfirmation.jsx";
+import {
+  buildLookalikeIndex,
+  classifyLookalikeRow,
+  collectKnownAddresses,
+  counterpartyAddress,
+  findLookalikeMatches,
+} from "./lookalike.js";
+import DestinationPicker from "./DestinationPicker.jsx";
+import { contactForDestination, saveContact } from "./contacts.js";
+import { contactNetworkKey } from "./contactValidation.js";
+import { useContacts } from "./useContacts.js";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { describeFriendbotResult } from "./friendbotResult";
 import { parseHexDataValue } from "./dataHex";
@@ -79,13 +93,18 @@ import {
   simulateRegisterBuilder,
   listKitewellBuilders,
   readKitewellBuilder,
-  createSponsoredAccountDraft,
-  sponsorAccountCreationWithFreighter,
+  createSponsoredOnboardingDraft,
+  coSignSponsoredOnboardingDraft,
+  collectSponsoredOnboardingSignature,
+  submitSponsoredOnboardingDraft,
+  SPONSOR_SEQUENCE_CHANGED_CODE,
   deployKitewellContract,
   computeWasmHash,
   compareWasmHashes,
   readPausedState,
   filterEventsByBuilder,
+  COSIGN_REQUIRED_EVENT,
+  signForCosignWithFreighter,
   resubmitStoredEnvelope,
   MAX_COMPOSED_OPERATIONS,
 } from "./freighter";
@@ -214,9 +233,16 @@ import {
   describeEndSponsorship,
   endSponsorshipWithFreighter,
   hasEndSponsorshipAction,
+  previewAccountSponsorshipReclaim,
+  reclaimAccountSponsorshipsWithFreighter,
 } from "./sponsorshipRevoke";
 import { decodeEnvelope, formatArgumentValue } from "./envelopeDecoder";
-import { formatSimulationFee, isSimulationReady } from "./simulationFees";
+import {
+  formatSimulationFee,
+  hasMaterialFeeChange,
+  isSimulationReady,
+  isSimulationStale,
+} from "./simulationFees";
 import { mapPaymentMemo } from "./paymentMemo";
 import {
   NETWORKS,
@@ -252,6 +278,7 @@ import {
 } from "./walletRegistry";
 import { getWalletAdapter } from "./walletAdapter";
 import MultisigCosignPanel from "./MultisigCosignPanel";
+import SigningRequirementsList from "./SigningRequirementsList";
 import { watchWallet } from "./walletAdapter";
 import LabAdminPanel from "./LabAdminPanel";
 import { completeWebAuthChallenge } from "./sep10WebAuth";
@@ -306,6 +333,7 @@ const TABS = [
   "Fund",
   "Assets",
   "Send",
+  "Contacts",
   "Compose",
   "Path",
   "Order",
@@ -328,6 +356,14 @@ const TABS = [
 const HOLDERS_PER_PAGE = 100;
 function readHideZeroAssetsPreference() {
   return readNetworkSetting("hideZeroAssets") ?? false;
+}
+
+function readHideLookalikeRowsPreference() {
+  try {
+    return readNetworkSetting("hideLookalikeRows") === true;
+  } catch {
+    return false;
+  }
 }
 
 const FEE_PERCENTILES = [{ key: "mode", label: "Mode" }, { key: "p10", label: "10th percentile" }, { key: "p99", label: "99th percentile" }];
@@ -359,6 +395,45 @@ const MEMO_FIELDS = {
     placeholder: "64 hexadecimal characters",
   },
 };
+
+function parseSponsorTrustlines(value) {
+  return String(value ?? "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const [assetCode = "", assetIssuer = "", limit = "1000000"] = line
+        .split(":")
+        .map((part) => part.trim());
+      return { assetCode, assetIssuer, limit };
+    });
+}
+
+function parseSponsorDataEntries(value) {
+  return String(value ?? "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const separator = line.indexOf("=");
+      return separator >= 0
+        ? { name: line.slice(0, separator).trim(), value: line.slice(separator + 1) }
+        : { name: line, value: "" };
+    });
+}
+
+function parseSponsorSigners(value) {
+  return String(value ?? "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const [key = "", weight = "1"] = line
+        .split(":")
+        .map((part) => part.trim());
+      return { key, weight };
+    });
+}
 
 function validatePositivePrice(value, label) {
   const text = String(value ?? "").trim();
@@ -406,6 +481,7 @@ export default function App() {
   const [, setResolvedFederation] = useState(null);
   const [rpcHealth, setRpcHealth] = useState({ ok: false, description: "Checking" });
   const [feeSetting, setFeeSetting] = useState(loadFeeSetting);
+  const [sorobanFeeControls, setSorobanFeeControls] = useState(() => getFeeControls());
   const [customFee, setCustomFee] = useState(() => loadFeeSetting()?.stroops ?? "");
   const [feeStats, setFeeStats] = useState(null);
   const [feeStatsError, setFeeStatsError] = useState(null);
@@ -482,6 +558,15 @@ export default function App() {
     };
   });
   const [sendPrepared, setSendPrepared] = useState(null);
+  const [lookalikePrompt, setLookalikePrompt] = useState(null);
+  const [dismissedLookalikeRows, setDismissedLookalikeRows] = useState(
+    () => new Set()
+  );
+  const [hideLookalikeRows, setHideLookalikeRows] = useState(
+    readHideLookalikeRowsPreference
+  );
+  const confirmedLookalikesRef = useRef(new Set());
+  const [pendingSaveContact, setPendingSaveContact] = useState(null);
   const [sep7Uri, setSep7Uri] = useState("");
   const [sep7Request, setSep7Request] = useState(null);
   const restoredAssetCheckedRef = useRef(false);
@@ -581,6 +666,8 @@ export default function App() {
   const [labError, setLabError] = useState(null);
   const [simulationFees, setSimulationFees] = useState(null);
   const [simulatedRegisterKey, setSimulatedRegisterKey] = useState(null);
+  const [pendingFeeConfirmation, setPendingFeeConfirmation] = useState(null);
+  const [feeNotice, setFeeNotice] = useState(null);
   const [labState, setLabState] = useState(null);
   const [labStateError, setLabStateError] = useState(null);
   const [outgoingSponsorships, setOutgoingSponsorships] = useState(null);
@@ -617,6 +704,10 @@ export default function App() {
   const [envelopeXdr, setEnvelopeXdr] = useState("");
   const [decodedEnvelope, setDecodedEnvelope] = useState(null);
   const [decodeError, setDecodeError] = useState(null);
+  // A flow the connected key could not fully authorise, offered to co-signing.
+  const [cosignOffer, setCosignOffer] = useState(null);
+  const [cosignSeed, setCosignSeed] = useState(null);
+  const [cosignBusy, setCosignBusy] = useState(false);
   const [muxedBuildForm, setMuxedBuildForm] = useState({ gAddress: "", id: "" });
   const [muxedBuildResult, setMuxedBuildResult] = useState(null);
   const [muxedSplitForm, setMuxedSplitForm] = useState({ mAddress: "" });
@@ -830,13 +921,25 @@ export default function App() {
   const [builderList, setBuilderList] = useState(null);
   const [builderListError, setBuilderListError] = useState(null);
 
-  // Sponsored account creation: draft XDR for the new account to co-sign.
+  // Sponsored onboarding: draft XDR, collected signatures and bundle fields.
   const [sponsorForm, setSponsorForm] = useState({
     newAccount: "",
     coSignedXdr: "",
+    startingBalance: "",
+    trustlines: "",
+    dataEntries: "",
+    signers: "",
+    sponsoredAccount: "",
+    code: "",
+    issuer: "",
   });
   const [sponsorDraft, setSponsorDraft] = useState(null);
   const [sponsorResult, setSponsorResult] = useState(null);
+
+  // Issue #764: grouped reclaim review and per-entry results.
+  const [sponsorshipRefresh, setSponsorshipRefresh] = useState(0);
+  const [reclaimReview, setReclaimReview] = useState(null);
+  const [reclaimResult, setReclaimResult] = useState(null);
 
   // Issue #668: ending one sponsorship from the list.
   const [endSponsorForm, setEndSponsorForm] = useState({
@@ -880,9 +983,11 @@ export default function App() {
       setFailedSubmits(historyKey ? persistentStore.snapshot("failed", historyKey) ?? [] : []);
       setSubmitted(historyKey ? persistentStore.snapshot("submitted", historyKey) ?? [] : []);
       setHideZeroCreditAssets(readHideZeroAssetsPreference());
+      setHideLookalikeRows(readHideLookalikeRowsPreference());
       const pair = readStoredOrderBookPair();
       setBookPair(previous => previous.selling === pair.selling && previous.buying === pair.buying ? previous : pair);
       setFeeSetting(loadFeeSetting());
+      setSorobanFeeControls(getFeeControls());
     };
     refresh();
     return persistentStore.subscribe(refresh);
@@ -1065,6 +1170,70 @@ export default function App() {
   }
   const memoField = MEMO_FIELDS[sendForm.memoType];
   const activeNetwork = getActiveNetwork();
+  const contacts = useContacts(networkId, activeNetwork);
+  const contactLookalikeIndex = useMemo(
+    () => buildLookalikeIndex(contacts),
+    [contacts]
+  );
+
+  async function guardLookalikeDestination(
+    destination,
+    action,
+    confirmKey = "destination"
+  ) {
+    const original = String(destination ?? "").trim();
+    if (!original) return action();
+    let compared = original;
+    if (original.includes("*")) {
+      try {
+        compared = await resolveFederationAddress(original);
+      } catch (err) {
+        showToast(err.message || "Federation lookup failed.", "error");
+        return undefined;
+      }
+    }
+    const knownIndex = buildLookalikeIndex(
+      collectKnownAddresses({
+        contacts,
+        transactions,
+        streamedPayments,
+        history: timelineSnapshot.records,
+        trades,
+        ownAddress: publicKey,
+      })
+    );
+    const longMatches = findLookalikeMatches(compared, knownIndex);
+    const contactIndex = buildLookalikeIndex(contacts, {
+      prefixLength: 2,
+      suffixLength: 2,
+    });
+    const shortMatches = findLookalikeMatches(compared, contactIndex);
+    const matches = [];
+    const seenMatchBases = new Set();
+    for (const match of [...longMatches, ...shortMatches]) {
+      if (seenMatchBases.has(match.baseAccount)) continue;
+      seenMatchBases.add(match.baseAccount);
+      matches.push(match);
+    }
+    if (!matches.length) return action();
+    const confirmationKey = `${confirmKey}:${matches[0].candidateBase}`;
+    if (confirmedLookalikesRef.current.has(confirmationKey)) {
+      return action();
+    }
+    setLookalikePrompt({
+      candidate: compared,
+      originalDestination: original,
+      matches,
+      onConfirm: () => {
+        confirmedLookalikesRef.current.add(confirmationKey);
+        setLookalikePrompt(null);
+        return action();
+      },
+      onCancel: () => setLookalikePrompt(null),
+    });
+    return undefined;
+  }
+
   const friendbotAvailable = isFriendbotAvailable();
   const pathModeField = PATH_MODE_FIELDS[pathForm.mode];
   const pathSendAsset = {
@@ -1304,7 +1473,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [publicKey, networkId]);
+  }, [publicKey, networkId, sponsorshipRefresh]);
 
   useEffect(() => {
     if (activeTab !== "Offers" || !publicKey) return;
@@ -1508,28 +1677,34 @@ export default function App() {
   const handleMergeAccount = async (e) => {
     e.preventDefault();
     if (!publicKey) return showToast("Connect a wallet first.", "error");
-    setLoading("merge");
-    try {
-      const result = await mergeAccountWithFreighter(
-        publicKey,
-        mergeForm.destination,
-        mergeForm.retypeDestination
-      );
-      showToast(
-        `Account merge submitted · ${result.hash.slice(0, 12)}…`,
-        "success",
-        explorerTxUrl(result.hash)
-      );
-      setPublicKey(null);
-      setBalances([]);
-      setTransactions([]);
-      setAccountDetails(null);
-      setMergeForm({ destination: "", retypeDestination: "" });
-    } catch (err) {
-      showToast(err.message || "Account merge failed.", "error");
-    } finally {
-      setLoading("");
-    }
+    return guardLookalikeDestination(
+      mergeForm.destination,
+      async () => {
+        setLoading("merge");
+        try {
+          const result = await mergeAccountWithFreighter(
+            publicKey,
+            mergeForm.destination,
+            mergeForm.retypeDestination
+          );
+          showToast(
+            `Account merge submitted · ${result.hash.slice(0, 12)}…`,
+            "success",
+            explorerTxUrl(result.hash)
+          );
+          setPublicKey(null);
+          setBalances([]);
+          setTransactions([]);
+          setAccountDetails(null);
+          setMergeForm({ destination: "", retypeDestination: "" });
+        } catch (err) {
+          showToast(err.message || "Account merge failed.", "error");
+        } finally {
+          setLoading("");
+        }
+      },
+      "merge"
+    );
   };
 
   const handleClaimableRefresh = useCallback(async () => {
@@ -1796,6 +1971,10 @@ export default function App() {
       setPendingTransactions([]);
       setSimulationFees(null);
       setSimulatedRegisterKey(null);
+      setPendingFeeConfirmation(null);
+      setFeeNotice(null);
+      setFeeSetting(loadFeeSetting());
+      setSorobanFeeControls(getFeeControls());
       setPendingError(null);
       setAccountDetails(null);
       setUnsignedEnvelope(null);
@@ -2016,29 +2195,35 @@ export default function App() {
   const handleCreateAccount = async (e) => {
     e.preventDefault();
     if (!publicKey) return showToast("Connect a wallet first.", "error");
-    setLoading("create-account");
-    setCreateAccountResult(null);
-    try {
-      const result = await createAccountWithFreighter(
-        publicKey,
-        createAccountForm.destination,
-        createAccountForm.startingBalance
-      );
-      setCreateAccountResult({
-        destination: createAccountForm.destination,
-        hash: result.hash,
-      });
-      await refreshBalances();
-      showToast(
-        `Account created · ${result.hash.slice(0, 12)}…`,
-        "success",
-        explorerTxUrl(result.hash)
-      );
-    } catch (err) {
-      showToast(err.message || "Create account failed.", "error");
-    } finally {
-      setLoading("");
-    }
+    return guardLookalikeDestination(
+      createAccountForm.destination,
+      async () => {
+        setLoading("create-account");
+        setCreateAccountResult(null);
+        try {
+          const result = await createAccountWithFreighter(
+            publicKey,
+            createAccountForm.destination,
+            createAccountForm.startingBalance
+          );
+          setCreateAccountResult({
+            destination: createAccountForm.destination,
+            hash: result.hash,
+          });
+          await refreshBalances();
+          showToast(
+            `Account created · ${result.hash.slice(0, 12)}…`,
+            "success",
+            explorerTxUrl(result.hash)
+          );
+        } catch (err) {
+          showToast(err.message || "Create account failed.", "error");
+        } finally {
+          setLoading("");
+        }
+      },
+      "create"
+    );
   };
 
   const handleTrust = async (e) => {
@@ -2304,20 +2489,31 @@ export default function App() {
 
   /** Build the unsigned envelope only: never signs and never submits. */
   const handlePreviewEnvelope = async () => {
-    setLoading("preview");
-    try {
-      const xdr = await buildSendEnvelope();
-      if (!xdr) return;
-      setUnsignedEnvelope(xdr);
-      showToast(
-        "Unsigned envelope ready. Nothing was signed or submitted.",
-        "info"
-      );
-    } catch (err) {
-      showToast(err.message || "Could not build the unsigned envelope.", "error");
-    } finally {
-      setLoading("");
-    }
+    const args = sendFormArgs();
+    if (!args) return;
+    return guardLookalikeDestination(
+      args.destination,
+      async () => {
+        setLoading("preview");
+        try {
+          const xdr = await buildSendEnvelope();
+          if (!xdr) return;
+          setUnsignedEnvelope(xdr);
+          showToast(
+            "Unsigned envelope ready. Nothing was signed or submitted.",
+            "info"
+          );
+        } catch (err) {
+          showToast(
+            err.message || "Could not build the unsigned envelope.",
+            "error"
+          );
+        } finally {
+          setLoading("");
+        }
+      },
+      "send"
+    );
   };
 
   const handleSend = async (e) => {
@@ -2327,22 +2523,63 @@ export default function App() {
 
     // Show the envelope before Freighter opens so it can be copied or handed
     // to another signer. The same XDR is signed on the next click.
-    if (!unsignedEnvelope) {
-      try {
-        const xdr = await buildSendEnvelope();
-        if (!xdr) return;
-        setUnsignedEnvelope(xdr);
-        showToast(
-          "Review the unsigned envelope, then click Sign & send to sign this exact XDR.",
-          "info"
-        );
-      } catch (err) {
-        showToast(err.message || "Could not build the unsigned envelope.", "error");
-      }
-      return;
-    }
+    return guardLookalikeDestination(
+      args.destination,
+      async () => {
+        if (!unsignedEnvelope) {
+          try {
+            const xdr = await buildSendEnvelope();
+            if (!xdr) return;
+            setUnsignedEnvelope(xdr);
+            showToast(
+              "Review the unsigned envelope, then click Sign & send to sign this exact XDR.",
+              "info"
+            );
+          } catch (err) {
+            showToast(
+              err.message || "Could not build the unsigned envelope.",
+              "error"
+            );
+          }
+          return;
+        }
+        setSigningConfirmationOpen(true);
+      },
+      "send"
+    );
+  };
 
-    setSigningConfirmationOpen(true);
+  const offerSaveAsContact = (destination, memoType, memo) => {
+    const trimmed = String(destination ?? "").trim();
+    if (!trimmed) return;
+    const key = contactNetworkKey(networkId, getActiveNetwork());
+    const currentContacts = persistentStore.snapshot("contacts", key) ?? [];
+    if (contactForDestination(currentContacts, trimmed)) return;
+    setPendingSaveContact({
+      destination: trimmed,
+      label: trimmed.length > 24 ? shortenAddress(trimmed) : trimmed,
+      memoType: memoType || "text",
+      memo: memo || "",
+    });
+  };
+
+  const handleSavePendingContact = async () => {
+    if (!pendingSaveContact) return;
+    const label = pendingSaveContact.label.trim();
+    if (!label) return showToast("Contact label is required.", "error");
+    try {
+      await saveContact(networkId, getActiveNetwork(), {
+        label,
+        address: pendingSaveContact.destination,
+        memoType: pendingSaveContact.memoType,
+        memo: pendingSaveContact.memo,
+        note: "",
+      });
+      setPendingSaveContact(null);
+      showToast(`Saved ${label} as a contact.`, "success");
+    } catch (err) {
+      showToast(err.message || "Could not save contact.", "error");
+    }
   };
 
   const handleConfirmedSend = async () => {
@@ -2356,6 +2593,7 @@ export default function App() {
       setUnsignedEnvelope(null);
       startTxWatch(result.hash);
       showToast("Payment submitted.", "success", explorerTxUrl(result.hash));
+      offerSaveAsContact(sendForm.destination, sendForm.memoType, sendForm.memo);
       await refreshBalances();
     } catch (err) {
       await handleSubmitFailure(err, err.message || "Payment failed.");
@@ -2387,6 +2625,9 @@ export default function App() {
         { destination: sendForm.destination, assetKey: sendForm.assetKey },
         next
       );
+      const paidDestination = sendForm.destination;
+      const paidMemoType = sendForm.memoType;
+      const paidMemo = sendForm.memo;
       setSendPrepared(null);
       trackSubmission(result.hash, "payment");
 
@@ -2399,6 +2640,7 @@ export default function App() {
         minTime: "",
         maxTime: "",
       });
+      offerSaveAsContact(paidDestination, paidMemoType, paidMemo);
 
       showToast(
         `Payment submitted · ${result.hash.slice(0, 12)}…`,
@@ -2425,49 +2667,55 @@ export default function App() {
       return showToast("Destination asset code and issuer are required.", "error");
     }
 
-    pathQuoteAbortRef.current?.abort();
-    const requestId = ++pathQuoteRequestRef.current;
-    const controller = new AbortController();
-    pathQuoteAbortRef.current = controller;
-    setLoading("pathquote");
-    setPathQuote(null);
-    try {
-      const destinationCheck = await checkPathPaymentDestination(
-        pathForm.destination,
-        pathDestAsset
-      );
-      if (!destinationCheck.ok) {
-        if (requestId === pathQuoteRequestRef.current) {
-          setPathQuote({ paths: [], error: destinationCheck.message });
+    return guardLookalikeDestination(
+      pathForm.destination,
+      async () => {
+        pathQuoteAbortRef.current?.abort();
+        const requestId = ++pathQuoteRequestRef.current;
+        const controller = new AbortController();
+        pathQuoteAbortRef.current = controller;
+        setLoading("pathquote");
+        setPathQuote(null);
+        try {
+          const destinationCheck = await checkPathPaymentDestination(
+            pathForm.destination,
+            pathDestAsset
+          );
+          if (!destinationCheck.ok) {
+            if (requestId === pathQuoteRequestRef.current) {
+              setPathQuote({ paths: [], error: destinationCheck.message });
+            }
+            return;
+          }
+          const paths = await fetchPathQuote({
+            mode: pathForm.mode,
+            sendAsset: pathSendAsset,
+            destAsset: pathDestAsset,
+            destination: pathForm.destination,
+            amount: pathForm.amount,
+            signal: controller.signal,
+          });
+          if (requestId !== pathQuoteRequestRef.current) return;
+          const sorted = [...paths].sort((a, b) =>
+            comparePathQuotes(a, b, pathForm.mode)
+          );
+          setPathQuote({
+            paths: sorted,
+            error: sorted.length
+              ? null
+              : "Horizon found no path for this asset pair and amount.",
+          });
+          if (sorted.length) handleUsePath(sorted[0]);
+        } catch (err) {
+          if (requestId === pathQuoteRequestRef.current && err.name !== "AbortError") {
+            setPathQuote({ paths: [], error: err.message || "Path lookup failed." });
+          }
+        } finally {
+          if (requestId === pathQuoteRequestRef.current) setLoading("");
         }
-        return;
-      }
-      const paths = await fetchPathQuote({
-        mode: pathForm.mode,
-        sendAsset: pathSendAsset,
-        destAsset: pathDestAsset,
-        destination: pathForm.destination,
-        amount: pathForm.amount,
-        signal: controller.signal,
-      });
-      if (requestId !== pathQuoteRequestRef.current) return;
-      const sorted = [...paths].sort((a, b) =>
-        comparePathQuotes(a, b, pathForm.mode)
-      );
-      setPathQuote({
-        paths: sorted,
-        error: sorted.length
-          ? null
-          : "Horizon found no path for this asset pair and amount.",
-      });
-      if (sorted.length) handleUsePath(sorted[0]);
-    } catch (err) {
-      if (requestId === pathQuoteRequestRef.current && err.name !== "AbortError") {
-        setPathQuote({ paths: [], error: err.message || "Path lookup failed." });
-      }
-    } finally {
-      if (requestId === pathQuoteRequestRef.current) setLoading("");
-    }
+      },
+      "path"
+    );
   };
 
   const handleUsePath = (quote) => {
@@ -2530,168 +2778,174 @@ export default function App() {
       return showToast("Destination asset code and issuer are required.", "error");
     }
 
-    const fingerprint = [
-      pathForm.mode,
+    return guardLookalikeDestination(
       pathForm.destination,
-      pathForm.amount,
-      pathForm.bound,
-      pathForm.sendAssetType,
-      pathForm.sendCode,
-      pathForm.sendIssuer,
-      pathForm.destAssetType,
-      pathForm.destCode,
-      pathForm.destIssuer,
-      pathForm.path,
-    ].join("|");
-    const gate = submitGuardRef.current.begin("path", fingerprint);
-    if (!gate.allowed) return;
-    if (
-      gate.duplicate &&
-      !confirmDuplicate(
-        "You submitted this exact path payment in the last 15 seconds. Submit it again?"
-      )
-    ) {
-      submitGuardRef.current.end("path");
-      return;
-    }
-
-    const capCheck = validateStrictReceiveCap({
-      mode: pathForm.mode,
-      sendMax: pathForm.bound,
-      quotes: pathQuote?.paths,
-    });
-    if (!capCheck.ok) {
-      submitGuardRef.current.end("path");
-      return showToast(capCheck.message, "error");
-    }
-
-    setLoading("path");
-    setTransactionFailure(null);
-    setPathResult(null);
-    setPathSubmitError(null);
-    try {
-      const destinationCheck = await checkPathPaymentDestination(
-        pathForm.destination,
-        pathDestAsset
-      );
-      if (!destinationCheck.ok) {
-        const blocked = new Error(destinationCheck.message);
-        blocked.preSign = true;
-        throw blocked;
-      }
-      let paymentPath = pathForm.path;
-      let paymentBound = pathForm.bound;
-      if (selectedPathQuote && !pathQuoteDetached) {
-        const toleranceBps = Math.round(Number(pathSlippagePercent) * 100);
-        if (!Number.isInteger(toleranceBps)) {
-          throw new Error("Slippage tolerance must use at most two decimal places.");
-        }
-        const freshQuotes = await fetchPathQuote({
-          mode: pathForm.mode,
-          sendAsset: pathSendAsset,
-          destAsset: pathDestAsset,
-          destination: pathForm.destination,
-          amount: pathForm.amount,
-        });
-        const freshQuote = freshQuotes.find(
-          (quote) => formatPathHops(quote.path) === formatPathHops(selectedPathQuote.path)
-        );
-        if (!freshQuote) {
-          throw new Error(
-            "The selected route is no longer available. Get a fresh quote and choose another route."
-          );
-        }
-
-        const amountWithinPreviousBound = isPathQuoteWithinBound(
+      async () => {
+        const fingerprint = [
           pathForm.mode,
-          freshQuote,
-          pathForm.bound
-        );
+          pathForm.destination,
+          pathForm.amount,
+          pathForm.bound,
+          pathForm.sendAssetType,
+          pathForm.sendCode,
+          pathForm.sendIssuer,
+          pathForm.destAssetType,
+          pathForm.destCode,
+          pathForm.destIssuer,
+          pathForm.path,
+        ].join("|");
+        const gate = submitGuardRef.current.begin("path", fingerprint);
+        if (!gate.allowed) return;
         if (
-          !amountWithinPreviousBound &&
-          !window.confirm(
-            `The selected route moved outside your previous bound.\n` +
-              `Previous quote: ${selectedPathQuote.sourceAmount} → ${selectedPathQuote.destinationAmount}\n` +
-              `Fresh quote: ${freshQuote.sourceAmount} → ${freshQuote.destinationAmount}\n` +
-              "Continue using a new bound calculated from the fresh quote?"
+          gate.duplicate &&
+          !confirmDuplicate(
+            "You submitted this exact path payment in the last 15 seconds. Submit it again?"
           )
         ) {
-          throw new Error("Payment cancelled. Review the refreshed quote before retrying.");
+          submitGuardRef.current.end("path");
+          return;
         }
 
-        paymentPath = formatPathHops(freshQuote.path);
-        paymentBound = pathPaymentBoundFromQuote({
+        const capCheck = validateStrictReceiveCap({
           mode: pathForm.mode,
-          sourceAmount: freshQuote.sourceAmount,
-          destinationAmount: freshQuote.destinationAmount,
-          toleranceBps,
+          sendMax: pathForm.bound,
+          quotes: pathQuote?.paths,
         });
-        setSelectedPathQuote(freshQuote);
-        setPathQuote({
-          paths: freshQuotes,
-          error: null,
-        });
-        setPathForm((previous) => ({
-          ...previous,
-          path: paymentPath,
-          bound: paymentBound,
-        }));
-      }
-      const sourceAccount = await getAccountDetails(publicKey);
-      if (baseReserveInStroops == null && sourceAccount.balances.some((entry) => entry.isNative)) {
-        throw new Error("Could not verify the sending account's native reserve.");
-      }
-      const sourceBalanceCheck = validatePathPaymentSourceBalance({
-        mode: pathForm.mode,
-        sendAmount: pathForm.amount,
-        sendMax: paymentBound,
-        sendAsset: pathSendAsset,
-        balances: sourceAccount.balances,
-        minimumBalanceInStroops: sourceAccount.balances.some((entry) => entry.isNative)
-          ? minimumBalanceInStroops(
-              baseReserveInStroops,
-              Number(sourceAccount.subentryCount)
-            )
-          : 0n,
-        feeInStroops: feeSetting?.stroops ?? TRANSACTION_FEE_STROOPS,
-      });
-      if (!sourceBalanceCheck.ok) {
-        throw new Error(sourceBalanceCheck.message);
-      }
-      const result = await pathPaymentWithFreighter({
-        publicKey,
-        destination: pathForm.destination,
-        mode: pathForm.mode,
-        sendAsset: pathSendAsset,
-        destAsset: pathDestAsset,
-        amount: pathForm.amount,
-        destMin: pathForm.mode === "strictSend" ? paymentBound : undefined,
-        sendMax: pathForm.mode === "strictReceive" ? paymentBound : undefined,
-        path: paymentPath,
-        timeoutSeconds: 60,
-      });
+        if (!capCheck.ok) {
+          submitGuardRef.current.end("path");
+          return showToast(capCheck.message, "error");
+        }
 
-      trackSubmission(result.hash, "pathPayment");
-      setPathResult({
-        hash: result.hash,
-        explorerUrl: explorerTxUrl(result.hash),
-      });
-      try {
-        const next = await getAccountBalances(publicKey);
-        setBalances(next);
-      } catch {
-        /* balance refresh is best-effort */
-      }
-      showToast(`Path payment submitted · ${result.hash.slice(0, 12)}…`);
-      startTxWatch(result.hash);
-    } catch (err) {
-      const failureMessage = submitFailureResult(err);
-      setPathSubmitError(failureMessage || "Path payment failed.");
-      await handleSubmitFailure(err, failureMessage || "Path payment failed.");
-    } finally {
-      submitGuardRef.current.end("path");
-      setLoading("");
-    }
+        setLoading("path");
+        setTransactionFailure(null);
+        setPathResult(null);
+        setPathSubmitError(null);
+        try {
+          const destinationCheck = await checkPathPaymentDestination(
+            pathForm.destination,
+            pathDestAsset
+          );
+          if (!destinationCheck.ok) {
+            const blocked = new Error(destinationCheck.message);
+            blocked.preSign = true;
+            throw blocked;
+          }
+          let paymentPath = pathForm.path;
+          let paymentBound = pathForm.bound;
+          if (selectedPathQuote && !pathQuoteDetached) {
+            const toleranceBps = Math.round(Number(pathSlippagePercent) * 100);
+            if (!Number.isInteger(toleranceBps)) {
+              throw new Error("Slippage tolerance must use at most two decimal places.");
+            }
+            const freshQuotes = await fetchPathQuote({
+              mode: pathForm.mode,
+              sendAsset: pathSendAsset,
+              destAsset: pathDestAsset,
+              destination: pathForm.destination,
+              amount: pathForm.amount,
+            });
+            const freshQuote = freshQuotes.find(
+              (quote) => formatPathHops(quote.path) === formatPathHops(selectedPathQuote.path)
+            );
+            if (!freshQuote) {
+              throw new Error(
+                "The selected route is no longer available. Get a fresh quote and choose another route."
+              );
+            }
+
+            const amountWithinPreviousBound = isPathQuoteWithinBound(
+              pathForm.mode,
+              freshQuote,
+              pathForm.bound
+            );
+            if (
+              !amountWithinPreviousBound &&
+              !window.confirm(
+                `The selected route moved outside your previous bound.\n` +
+                  `Previous quote: ${selectedPathQuote.sourceAmount} → ${selectedPathQuote.destinationAmount}\n` +
+                  `Fresh quote: ${freshQuote.sourceAmount} → ${freshQuote.destinationAmount}\n` +
+                  "Continue using a new bound calculated from the fresh quote?"
+              )
+            ) {
+              throw new Error("Payment cancelled. Review the refreshed quote before retrying.");
+            }
+
+            paymentPath = formatPathHops(freshQuote.path);
+            paymentBound = pathPaymentBoundFromQuote({
+              mode: pathForm.mode,
+              sourceAmount: freshQuote.sourceAmount,
+              destinationAmount: freshQuote.destinationAmount,
+              toleranceBps,
+            });
+            setSelectedPathQuote(freshQuote);
+            setPathQuote({
+              paths: freshQuotes,
+              error: null,
+            });
+            setPathForm((previous) => ({
+              ...previous,
+              path: paymentPath,
+              bound: paymentBound,
+            }));
+          }
+          const sourceAccount = await getAccountDetails(publicKey);
+          if (baseReserveInStroops == null && sourceAccount.balances.some((entry) => entry.isNative)) {
+            throw new Error("Could not verify the sending account's native reserve.");
+          }
+          const sourceBalanceCheck = validatePathPaymentSourceBalance({
+            mode: pathForm.mode,
+            sendAmount: pathForm.amount,
+            sendMax: paymentBound,
+            sendAsset: pathSendAsset,
+            balances: sourceAccount.balances,
+            minimumBalanceInStroops: sourceAccount.balances.some((entry) => entry.isNative)
+              ? minimumBalanceInStroops(
+                  baseReserveInStroops,
+                  Number(sourceAccount.subentryCount)
+                )
+              : 0n,
+            feeInStroops: feeSetting?.stroops ?? TRANSACTION_FEE_STROOPS,
+          });
+          if (!sourceBalanceCheck.ok) {
+            throw new Error(sourceBalanceCheck.message);
+          }
+          const result = await pathPaymentWithFreighter({
+            publicKey,
+            destination: pathForm.destination,
+            mode: pathForm.mode,
+            sendAsset: pathSendAsset,
+            destAsset: pathDestAsset,
+            amount: pathForm.amount,
+            destMin: pathForm.mode === "strictSend" ? paymentBound : undefined,
+            sendMax: pathForm.mode === "strictReceive" ? paymentBound : undefined,
+            path: paymentPath,
+            timeoutSeconds: 60,
+          });
+
+          trackSubmission(result.hash, "pathPayment");
+          setPathResult({
+            hash: result.hash,
+            explorerUrl: explorerTxUrl(result.hash),
+          });
+          try {
+            const next = await getAccountBalances(publicKey);
+            setBalances(next);
+          } catch {
+            /* balance refresh is best-effort */
+          }
+          showToast(`Path payment submitted · ${result.hash.slice(0, 12)}…`);
+          startTxWatch(result.hash);
+        } catch (err) {
+          const failureMessage = submitFailureResult(err);
+          setPathSubmitError(failureMessage || "Path payment failed.");
+          await handleSubmitFailure(err, failureMessage || "Path payment failed.");
+        } finally {
+          submitGuardRef.current.end("path");
+          setLoading("");
+        }
+      },
+      "path"
+    );
   };
 
   const handleClawback = async (e) => {
@@ -2770,7 +3024,12 @@ export default function App() {
         assetIssuer: sponsorForm.issuer,
       });
       trackSubmission(result.hash, "sponsorTrustline");
-      setSponsorForm({ sponsoredAccount: "", code: "", issuer: "" });
+      setSponsorForm((previous) => ({
+        ...previous,
+        sponsoredAccount: "",
+        code: "",
+        issuer: "",
+      }));
       showToast(
         `Sponsored trustline submitted · ${result.hash.slice(0, 12)}…`,
         "success",
@@ -4228,6 +4487,20 @@ export default function App() {
     direction: publicKey ? historyFilters.direction || null : null,
     publicKey,
   });
+  const classifyHistoryRow = (tx) =>
+    classifyLookalikeRow(tx, contactLookalikeIndex, {
+      ownAddress: publicKey,
+    });
+  const classifyTradeRow = (trade) =>
+    classifyLookalikeRow(trade, contactLookalikeIndex, {
+      ownAddress: publicKey,
+    });
+  const displayedTransactions = hideLookalikeRows
+    ? filteredTransactions.filter((tx) => !classifyHistoryRow(tx).marked)
+    : filteredTransactions;
+  const displayedTrades = hideLookalikeRows
+    ? trades.filter((trade) => !classifyTradeRow(trade).marked)
+    : trades;
   const currentHistoryCursor = pageCursors[pageCursors.length - 1];
 
   const loadLabInfo = async () => {
@@ -4357,6 +4630,81 @@ export default function App() {
     }
   };
 
+  const submitRegister = async ({ contractId, name, confirmMaterialChange = false }) => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!rpcHealth.ok) {
+      return showToast(
+        "Soroban RPC unreachable — the contract cannot be invoked until it recovers.",
+        "error"
+      );
+    }
+    const trimmedName = (name || "").trim();
+    if (!trimmedName) {
+      return showToast("Enter a builder name to register.", "error");
+    }
+    setLoading("register");
+    setTransactionFailure(null);
+    setFeeNotice(null);
+    try {
+      const result = registerSponsor
+        ? await registerBuilderWithSponsor(
+            publicKey,
+            contractId,
+            trimmedName,
+            labInfo?.network?.passphrase
+          )
+        : await registerBuilderWithFreighter(
+            publicKey,
+            contractId,
+            trimmedName,
+            labInfo?.network?.passphrase,
+            {
+              formKey: JSON.stringify([publicKey, networkId, contractId, trimmedName]),
+              latestLedger: rpcHealth.latestLedger ?? latestLedgerSeq ?? undefined,
+              confirmMaterialChange,
+            }
+          );
+      trackSubmission(result.hash, "register");
+      setLastRegisterTx(result);
+      setRegisterSponsorRefusal(null);
+      setRegisterForm({ name: "" });
+      setSimulationFees(null);
+      setSimulatedRegisterKey(null);
+      setPendingFeeConfirmation(null);
+      showToast(
+        result.retried
+          ? `Registered after a resource retry with a larger margin · ${result.hash.slice(0, 12)}…`
+          : result.confirmed
+            ? `Registered on-chain · ${result.hash.slice(0, 12)}…`
+            : `Submitted · ${result.hash.slice(0, 12)}…`,
+        "success",
+        explorerTxUrl(result.hash)
+      );
+      startTxWatch(result.hash);
+      const state = await readKitewellState(contractId, publicKey);
+      setLabState(state);
+    } catch (err) {
+      if (err?.code === "FEE_CEILING") {
+        setFeeNotice(err.message);
+      } else if (err?.code === "FEE_CHANGED" && err.previousFee && err.newFee) {
+        setPendingFeeConfirmation({
+          previous: err.previousFee,
+          next: err.newFee,
+          name: trimmedName,
+          contractId,
+          formKey: JSON.stringify([publicKey, networkId, contractId, trimmedName]),
+        });
+      } else if (registerSponsor) {
+        setRegisterSponsorRefusal(err.message || "Sponsorship was refused. Choose self-pay to retry.");
+      }
+      trackFailedSubmit("register", err);
+      showContractFailure(err, "Contract invoke failed.");
+    } finally {
+      submitGuardRef.current.end("register");
+      setLoading("");
+    }
+  };
+
   const handleRegister = async (e) => {
     e.preventDefault();
     if (!publicKey) return showToast("Connect a wallet first.", "error");
@@ -4373,53 +4721,71 @@ export default function App() {
         "error"
       );
     }
-    if (!registerForm.name.trim()) {
+    const trimmedName = registerForm.name.trim();
+    if (!trimmedName) {
       return showToast("Enter a builder name to register.", "error");
+    }
+    if (!simulationFees || simulationFees.error || !simulatedRegisterKey) {
+      return showToast("Simulate this registration successfully before signing.", "error");
     }
     const expectedSimulationKey = JSON.stringify([
       publicKey,
       networkId,
       contractId,
-      registerForm.name.trim(),
+      trimmedName,
     ]);
-    if (
-      simulationFees?.error ||
-      simulatedRegisterKey !== expectedSimulationKey
-    ) {
-      return showToast("Simulate this registration successfully before signing.", "error");
+    const formChanged = simulatedRegisterKey !== expectedSimulationKey;
+    const stale = isSimulationStale(
+      simulationFees,
+      rpcHealth.latestLedger ?? latestLedgerSeq ?? null,
+      5
+    );
+    if (formChanged || stale) {
+      setPendingFeeConfirmation(null);
+      setLoading("simulate");
+      try {
+        const fresh = await simulateRegisterBuilder(publicKey, contractId, trimmedName);
+        setSimulationFees(fresh);
+        if (fresh.error) {
+          if (fresh.decoded) setTransactionFailure({ soroban: fresh.decoded });
+          setSimulatedRegisterKey(null);
+          showToast(`Simulation failed: ${fresh.error}`, "error");
+          return;
+        }
+        setSimulatedRegisterKey(expectedSimulationKey);
+        const previousFee = {
+          totalFee: simulationFees.marginedTotalFee ?? simulationFees.totalFee,
+        };
+        const nextFee = { totalFee: fresh.marginedTotalFee ?? fresh.totalFee };
+        if (hasMaterialFeeChange(previousFee, nextFee)) {
+          setPendingFeeConfirmation({
+            previous: previousFee,
+            next: nextFee,
+            name: trimmedName,
+            contractId,
+            formKey: expectedSimulationKey,
+          });
+          showToast(
+            "The simulated fee changed materially. Confirm the new fee to sign.",
+            "info"
+          );
+          return;
+        }
+      } catch (err) {
+        showToast(err?.decoded?.message || err.message || "Simulation failed.", "error");
+        return;
+      } finally {
+        setLoading("");
+      }
     }
-    setLoading("register");
-    setTransactionFailure(null);
-    try {
-      const result = await (registerSponsor ? registerBuilderWithSponsor : registerBuilderWithFreighter)(
-        publicKey,
-        contractId,
-        registerForm.name,
-        labInfo?.network?.passphrase
-      );
-      trackSubmission(result.hash, "register");
-      setLastRegisterTx(result);
-      setRegisterSponsorRefusal(null);
-      setRegisterForm({ name: "" });
-      setSimulationFees(null);
-      setSimulatedRegisterKey(null);
-      showToast(
-        result.confirmed
-          ? `Registered on-chain · ${result.hash.slice(0, 12)}…`
-          : `Submitted · ${result.hash.slice(0, 12)}…`,
-        "success"
-      );
-      startTxWatch(result.hash);
-      const state = await readKitewellState(contractId, publicKey);
-      setLabState(state);
-    } catch (err) {
-      if (registerSponsor) setRegisterSponsorRefusal(err.message || "Sponsorship was refused. Choose self-pay to retry.");
-      trackFailedSubmit("register", err);
-      showContractFailure(err, "Contract invoke failed.");
-    } finally {
-      submitGuardRef.current.end("register");
-      setLoading("");
-    }
+    await submitRegister({ contractId, name: trimmedName });
+  };
+
+  const handleConfirmFeeChange = async () => {
+    if (!pendingFeeConfirmation) return;
+    const { contractId, name } = pendingFeeConfirmation;
+    setPendingFeeConfirmation(null);
+    await submitRegister({ contractId, name, confirmMaterialChange: true });
   };
 
   const labContractId = () => activeContractId;
@@ -4932,22 +5298,36 @@ export default function App() {
     [activeContractId]
   );
 
-  // Issue #572: the draft is the unsigned three-op envelope that only the new
-  // account's owner can co-sign. Nothing is submitted until both signatures
-  // are present.
+  const updateSponsorBundleField = (changes) => {
+    setSponsorForm((previous) => ({
+      ...previous,
+      ...changes,
+      coSignedXdr: "",
+    }));
+    setSponsorDraft(null);
+    setSponsorResult(null);
+  };
+
+  // Issue #764: the draft is one onboarding transaction. Its required signers
+  // and collected signatures are tracked; a moved sponsor sequence invalidates
+  // the draft and its collected signatures before submission.
   const handleBuildSponsorDraft = async () => {
     if (!publicKey) return showToast("Connect a wallet first.", "error");
     setSponsorDraft(null);
     setSponsorResult(null);
+    setReclaimResult(null);
     setLoading("sponsor-draft");
     try {
-      const draft = await createSponsoredAccountDraft(
-        publicKey,
-        sponsorForm.newAccount
-      );
+      const draft = await createSponsoredOnboardingDraft(publicKey, {
+        newAccount: sponsorForm.newAccount,
+        startingBalance: sponsorForm.startingBalance,
+        trustlines: parseSponsorTrustlines(sponsorForm.trustlines),
+        dataEntries: parseSponsorDataEntries(sponsorForm.dataEntries),
+        signers: parseSponsorSigners(sponsorForm.signers),
+      });
       setSponsorDraft(draft);
       showToast(
-        "Unsigned sponsorship envelope ready. Have the new account sign it, then paste the signed XDR.",
+        `Onboarding draft ready. Required signers: ${draft.requiredSigners.length}. Reserve locked: ${draft.reserve.lockedReserveXlm} XLM.`,
         "info"
       );
     } catch (err) {
@@ -4957,10 +5337,52 @@ export default function App() {
     }
   };
 
+  const handleSponsorCoSignInWallet = async () => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    if (!sponsorDraft) return showToast("Build the onboarding draft first.", "error");
+    setLoading("sponsor-cosign");
+    try {
+      const updated = await coSignSponsoredOnboardingDraft(sponsorDraft, publicKey);
+      setSponsorDraft(updated);
+      showToast(
+        `Signature added for ${shortenAddress(publicKey)}. Collected ${updated.collectedSigners.length}/${updated.requiredSigners.length}.`,
+        "success"
+      );
+    } catch (err) {
+      showToast(err.message || "Could not add the wallet signature.", "error");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleAddSponsorSignature = () => {
+    if (!sponsorDraft) return showToast("Build the onboarding draft first.", "error");
+    if (!sponsorForm.coSignedXdr.trim()) {
+      return showToast("Paste a signed envelope first.", "error");
+    }
+    try {
+      const updated = collectSponsoredOnboardingSignature(
+        sponsorDraft,
+        sponsorForm.coSignedXdr.trim()
+      );
+      setSponsorDraft(updated);
+      showToast(
+        `Signed envelope accepted. Collected ${updated.collectedSigners.length}/${updated.requiredSigners.length}.`,
+        "success"
+      );
+    } catch (err) {
+      showToast(err.message || "The pasted signature was refused.", "error");
+    }
+  };
+
   const handleSponsorAccount = async (event) => {
     event.preventDefault();
     if (!publicKey) return showToast("Connect a wallet first.", "error");
-    if (!sponsorForm.coSignedXdr.trim()) {
+    if (!sponsorDraft) {
+      return showToast("Build the onboarding draft first.", "error");
+    }
+    const pasted = sponsorForm.coSignedXdr.trim();
+    if (!pasted && !sponsorDraft.collectedSigners?.includes(sponsorDraft.newAccount)) {
       return showToast(
         "The new account must co-sign before this is submitted.",
         "error"
@@ -4970,20 +5392,93 @@ export default function App() {
     setLoading("sponsor");
     setSponsorResult(null);
     try {
-      const result = await sponsorAccountCreationWithFreighter(
-        publicKey,
-        sponsorForm.newAccount,
-        sponsorForm.coSignedXdr.trim()
+      const result = await submitSponsoredOnboardingDraft(
+        sponsorDraft,
+        pasted ? { signedXdr: pasted } : {}
       );
       setSponsorResult(result);
-      setSponsorForm({ newAccount: "", coSignedXdr: "" });
+      setSponsorForm((previous) => ({
+        ...previous,
+        newAccount: "",
+        coSignedXdr: "",
+        startingBalance: "",
+        trustlines: "",
+        dataEntries: "",
+        signers: "",
+      }));
       setSponsorDraft(null);
-      showToast(`Sponsored account created · ${result.hash.slice(0, 12)}…`);
-      trackSubmission(result.hash, "sponsorAccount");
+      setSponsorshipRefresh((value) => value + 1);
+      showToast(`Sponsored onboarding submitted · ${result.hash.slice(0, 12)}…`);
+      trackSubmission(result.hash, "sponsorOnboarding");
       startTxWatch(result.hash);
     } catch (err) {
-      trackFailedSubmit("sponsorAccount", err);
+      if (
+        err?.code === SPONSOR_SEQUENCE_CHANGED_CODE ||
+        err?.invalidatedSignatures
+      ) {
+        setSponsorDraft(null);
+        setSponsorForm((previous) => ({ ...previous, coSignedXdr: "" }));
+        showToast(
+          err.message ||
+            "The sponsor's sequence changed. The draft and collected signatures were invalidated.",
+          "error"
+        );
+        return;
+      }
+      trackFailedSubmit("sponsorOnboarding", err);
       showToast(err.message || "Sponsored account creation failed.", "error");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleReviewReclaim = async (group) => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    setReclaimResult(null);
+    setLoading(`reclaim-review-${group.sponsoredAccount}`);
+    try {
+      const plan = await previewAccountSponsorshipReclaim(
+        publicKey,
+        group.sponsoredAccount,
+        group.entries || []
+      );
+      setReclaimReview({ ...plan, group });
+    } catch (err) {
+      showToast(err.message || "Could not plan the reserve reclaim.", "error");
+    } finally {
+      setLoading("");
+    }
+  };
+
+  const handleReclaimSponsorships = async (group) => {
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    setLoading(`reclaim-${group.sponsoredAccount}`);
+    try {
+      const result = await reclaimAccountSponsorshipsWithFreighter(
+        publicKey,
+        group.sponsoredAccount,
+        group.entries || []
+      );
+      setReclaimResult(result);
+      setReclaimReview(null);
+      if (result.submitted) {
+        setSponsorshipRefresh((value) => value + 1);
+        showToast(`Reserves reclaimed · ${result.hash.slice(0, 12)}…`, "success");
+      } else {
+        showToast("No sponsorship entry could be reclaimed yet.", "info");
+      }
+    } catch (err) {
+      if (err?.entries) {
+        setReclaimResult({
+          submitted: false,
+          hash: null,
+          sponsoredAccount: group.sponsoredAccount,
+          entries: err.entries,
+          explanation: err.message || "Reserve reclaim failed.",
+        });
+      }
+      trackFailedSubmit("reclaimSponsorships", err);
+      showToast(err.message || "Reserve reclaim failed.", "error");
     } finally {
       setLoading("");
     }
@@ -5023,6 +5518,7 @@ export default function App() {
         assetCode: "",
         assetIssuer: "",
       });
+      setSponsorshipRefresh((value) => value + 1);
       showToast(`Sponsorship ended · ${result.hash.slice(0, 12)}…`, "success");
     } catch (err) {
       trackFailedSubmit("endSponsorship", err);
@@ -5186,6 +5682,7 @@ export default function App() {
 
     try {
       setFeeSetting(saveFeeSetting({ source, stroops }));
+      setSorobanFeeControls(getFeeControls());
       showToast(`Fee set to ${stroops} stroops per operation.`);
     } catch (err) {
       showToast(err.message || "Could not save the fee.", "error");
@@ -5197,9 +5694,30 @@ export default function App() {
     try {
       const saved = saveFeeSetting({ source: "custom", stroops: customFee });
       setFeeSetting(saved);
+      setSorobanFeeControls(getFeeControls());
       showToast(`Fee set to ${saved.stroops} stroops per operation.`);
     } catch (err) {
       showToast(err.message || "Could not save the fee.", "error");
+    }
+  };
+
+  const handleSaveSorobanFeeControls = (event) => {
+    event.preventDefault();
+    try {
+      const current = loadFeeSetting();
+      const saved = saveFeeSetting({
+        source: current?.source ?? "custom",
+        stroops: current?.stroops ?? "100",
+        contractFee: sorobanFeeControls.contractFee,
+        instructionMargin: sorobanFeeControls.instructionMarginPercent,
+        resourceMargin: sorobanFeeControls.resourceMarginPercent,
+        maxFee: sorobanFeeControls.maxFee,
+      });
+      setFeeSetting(saved);
+      setSorobanFeeControls(getFeeControls());
+      showToast("Soroban fee controls saved.");
+    } catch (err) {
+      showToast(err.message || "Could not save Soroban fee controls.", "error");
     }
   };
 
@@ -5243,6 +5761,28 @@ export default function App() {
     }
   };
 
+  useEffect(() => {
+    const onCosignRequired = (event) => setCosignOffer(event.detail);
+    window.addEventListener(COSIGN_REQUIRED_EVENT, onCosignRequired);
+    return () => window.removeEventListener(COSIGN_REQUIRED_EVENT, onCosignRequired);
+  }, []);
+
+  const handOffToCosign = async () => {
+    if (!cosignOffer) return;
+    setCosignBusy(true);
+    try {
+      const signed = await signForCosignWithFreighter(cosignOffer.unsignedXdr, cosignOffer.publicKey);
+      setCosignSeed(signed);
+      setCosignOffer(null);
+      activateTab("Lab");
+      showToast("Signed. Collect the remaining signatures in the co-sign panel.");
+    } catch (error) {
+      showToast(error?.message || "Signing was cancelled.", "error");
+    } finally {
+      setCosignBusy(false);
+    }
+  };
+
   const handleBuildMuxed = (event) => {
     event.preventDefault();
     setMuxedError(null);
@@ -5269,6 +5809,29 @@ export default function App() {
     } catch (err) {
       setMuxedError(err.message || "Could not split the muxed address.");
     }
+  };
+
+  const toggleHideLookalikeRows = (checked) => {
+    setHideLookalikeRows(checked);
+    writeNetworkSetting("hideLookalikeRows", checked);
+  };
+
+  const dismissLookalikeRow = (rowKey) => {
+    setDismissedLookalikeRows((previous) => {
+      const next = new Set(previous);
+      next.add(rowKey);
+      return next;
+    });
+  };
+
+  const handleCopyToSend = (tx) => {
+    const destination = counterpartyAddress(tx, publicKey);
+    if (!destination) {
+      return showToast("This history row has no counterparty address.", "error");
+    }
+    updateSendForm({ destination, amount: "" });
+    setActiveTab("Send");
+    showToast("Destination copied to the Send form.", "info");
   };
 
   const activateTab = (tab) => {
@@ -5367,6 +5930,8 @@ export default function App() {
     setLoading("simulate");
     setSimulationFees(null);
     setSimulatedRegisterKey(null);
+    setPendingFeeConfirmation(null);
+    setFeeNotice(null);
     try {
       const fees = await simulateRegisterBuilder(
         publicKey,
@@ -5626,6 +6191,32 @@ export default function App() {
         </div>
       )}
 
+      {cosignOffer && (
+        <div className="info-box info-box--warning" role="alert">
+          <span className="eyebrow">More signatures needed</span>
+          <p className="muted">
+            Your key alone cannot authorise this transaction, so nothing was signed or submitted.
+          </p>
+          <ul className="signature-list">
+            {cosignOffer.shortfall.map((line) => (
+              <li key={line}>{line}</li>
+            ))}
+          </ul>
+          <div className="section__row">
+            <button
+              type="button"
+              className="btn btn--primary"
+              disabled={cosignBusy}
+              onClick={handOffToCosign}
+            >
+              {cosignBusy ? "Signing in Freighter…" : "Sign and hand to co-signing"}
+            </button>
+            <button type="button" className="btn" disabled={cosignBusy} onClick={() => setCosignOffer(null)}>
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
       {publicKey && (walletNotice || (walletState?.networkPassphrase && walletState.networkPassphrase !== activeNetwork.passphrase)) && (
         <div className="info-box info-box--warning" role="status">
           <span className="eyebrow">Wallet</span>
@@ -5786,7 +6377,7 @@ export default function App() {
               </div>
               <div className="hero-card__key">
                 <span className="eyebrow">Public key</span>
-                <code>{shortenAddress(publicKey)}</code>
+                <AddressDisplay address={publicKey} />
                 <button
                   className="icon-btn"
                   type="button"
@@ -5962,6 +6553,14 @@ export default function App() {
         >
           {/* A disabled fieldset disables every control inside it, so nothing offline can build, sign or submit. */}
           <fieldset className="panel__fence" disabled={Boolean(actionBlockReason(connection.phase, activeTab))}>
+          {lookalikePrompt && (
+            <LookalikeConfirmation
+              candidate={lookalikePrompt.candidate}
+              matches={lookalikePrompt.matches}
+              onConfirm={lookalikePrompt.onConfirm}
+              onCancel={lookalikePrompt.onCancel}
+            />
+          )}
           {activeTab === "Wallet" && (
             <div className="section">
               <h2>Connect wallet</h2>
@@ -6208,20 +6807,26 @@ export default function App() {
                         </ul>
                       </div>
                     )}
-                    <label className="label" htmlFor="merge-destination">
-                      Destination public key
-                    </label>
-                    <input
+                    <DestinationPicker
                       id="merge-destination"
-                      className="input"
+                      label="Destination public key"
+                      placeholder="G..."
                       value={mergeForm.destination}
-                      onChange={(e) =>
+                      onChange={(destination) =>
                         setMergeForm((prev) => ({
                           ...prev,
-                          destination: e.target.value,
+                          destination,
                         }))
                       }
-                      placeholder="G..."
+                      onSelect={(destination) =>
+                        setMergeForm((prev) => ({
+                          ...prev,
+                          destination,
+                        }))
+                      }
+                      contacts={contacts}
+                      networkId={networkId}
+                      network={activeNetwork}
                       required
                     />
                     <label className="label" htmlFor="merge-retype">
@@ -6265,22 +6870,117 @@ export default function App() {
                       <p className="muted">No outgoing sponsorships.</p>
                     ) : (
                       <ul className="balance-list">
-                        {outgoingSponsorships.map((sponsorship) => (
-                          <li
-                            key={`${sponsorship.sponsoredAccount}-${sponsorship.entryType}`}
-                            className="balance-row"
-                          >
-                            <div>
-                              <strong>
-                                {shortenAddress(sponsorship.sponsoredAccount)}
-                              </strong>
-                              <span className="muted balance-row__issuer">
-                                {sponsorship.entryType}
-                              </span>
-                            </div>
-                          </li>
-                        ))}
+                        {outgoingSponsorships.map((group) => {
+                          const entries = group.entries || [group];
+                          return (
+                            <li
+                              key={group.sponsoredAccount}
+                              className="balance-row"
+                            >
+                              <div>
+                                <strong>
+                                  <AddressDisplay
+                                    address={group.sponsoredAccount}
+                                  />
+                                </strong>
+                                <span className="muted balance-row__issuer">
+                                  {group.entryCount ?? entries.length}{" "}
+                                  {(group.entryCount ?? entries.length) === 1
+                                    ? "entry"
+                                    : "entries"}{" "}
+                                  · locked {group.lockedReserveXlm ?? group.totalLockedReserveXlm ?? "—"} XLM
+                                </span>
+                                <ul className="balance-list">
+                                  {entries.map((entry, index) => (
+                                    <li key={entry.id || `${group.sponsoredAccount}-${index}`}>
+                                      <span className="muted">
+                                        {entry.assetCode
+                                          ? `${entry.assetCode}:${entry.assetIssuer}`
+                                          : entry.name
+                                            ? `data:${entry.name}`
+                                            : entry.signerKey
+                                              ? `signer ${shortenAddress(entry.signerKey)}`
+                                              : entry.entryType || "Entry"}
+                                        {entry.reserveXlm ? ` · ${entry.reserveXlm} XLM` : ""}
+                                      </span>
+                                    </li>
+                                  ))}
+                                </ul>
+                              </div>
+                              <button
+                                className="btn btn--secondary btn--sm"
+                                type="button"
+                                onClick={() => handleReviewReclaim(group)}
+                                disabled={loading === `reclaim-review-${group.sponsoredAccount}`}
+                              >
+                                {loading === `reclaim-review-${group.sponsoredAccount}`
+                                  ? "Checking…"
+                                  : "Review reclaim"}
+                              </button>
+                            </li>
+                          );
+                        })}
                       </ul>
+                    )}
+                    {reclaimReview && (
+                      <div className="info-box info-box--warning">
+                        <span className="eyebrow">Confirm reserve reclaim</span>
+                        <p className="muted">
+                          {reclaimReview.explanation} Sponsored account:{" "}
+                          {shortenAddress(reclaimReview.sponsoredAccount)}.
+                        </p>
+                        <ul>
+                          {(reclaimReview.entries || []).map((entry, index) => (
+                            <li key={`${entry.sponsoredAccount}-${index}`}>
+                              {entry.entryType}: {entry.entryLabel || entry.assetCode || entry.name || entry.signerKey || "entry"} —{" "}
+                              {entry.reclaimable
+                                ? `will be revoked (${entry.reserveXlm} XLM reserve)`
+                                : `excluded: ${entry.reason}`}
+                            </li>
+                          ))}
+                        </ul>
+                        <div className="section__row">
+                          <button
+                            className="btn btn--secondary"
+                            type="button"
+                            onClick={() => setReclaimReview(null)}
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            className="btn btn--primary"
+                            type="button"
+                            onClick={() => handleReclaimSponsorships(reclaimReview.group)}
+                            disabled={loading === `reclaim-${reclaimReview.sponsoredAccount}` || (reclaimReview.reclaimable || []).length === 0}
+                          >
+                            {loading === `reclaim-${reclaimReview.sponsoredAccount}`
+                              ? "Signing in Freighter…"
+                              : "Sign & reclaim reserves"}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    {reclaimResult && (
+                      <div className="info-box" role="status">
+                        <span className="eyebrow">Reserve reclaim results</span>
+                        <p className="muted">
+                          {reclaimResult.hash
+                            ? `Reclaim transaction ${reclaimResult.hash.slice(0, 12)}…`
+                            : reclaimResult.explanation || "No transaction was submitted."}
+                        </p>
+                        <ul>
+                          {(reclaimResult.entries || reclaimResult.results || []).map((entry, index) => (
+                            <li key={`${entry.sponsoredAccount}-result-${index}`}>
+                              {entry.entryType}: {entry.entryLabel || entry.assetCode || entry.name || entry.signerKey || "entry"} —{" "}
+                              {entry.status === "revoked" || entry.revoked
+                                ? "revoked"
+                                : entry.status === "failed"
+                                  ? `failed: ${entry.error || "submission failed"}`
+                                  : `excluded: ${entry.reason || "owner cannot cover the reserve"}`}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
                     )}
                   </div>
                   <div className="section__row">
@@ -6359,20 +7059,26 @@ export default function App() {
                 <p className="muted">
                   Create and fund a new Stellar account using XLM from the connected wallet.
                 </p>
-                <label className="label" htmlFor="create-account-key">
-                  New account public key
-                </label>
-                <input
+                <DestinationPicker
                   id="create-account-key"
-                  className="input"
+                  label="New account public key"
+                  placeholder="G..."
                   value={createAccountForm.destination}
-                  onChange={(e) =>
+                  onChange={(destination) =>
                     setCreateAccountForm((prev) => ({
                       ...prev,
-                      destination: e.target.value,
+                      destination,
                     }))
                   }
-                  placeholder="G..."
+                  onSelect={(destination) =>
+                    setCreateAccountForm((prev) => ({
+                      ...prev,
+                      destination,
+                    }))
+                  }
+                  contacts={contacts}
+                  networkId={networkId}
+                  network={activeNetwork}
                   required
                 />
                 <label className="label" htmlFor="create-account-balance">
@@ -6488,7 +7194,7 @@ export default function App() {
                         <strong>{b.code}</strong>
                         {!b.isNative && (
                           <span className="muted balance-row__issuer">
-                            {shortenAddress(b.issuer)}
+                            <AddressDisplay address={b.issuer} />
                           </span>
                         )}
                         <div className="balance-row__liabilities">
@@ -6586,12 +7292,16 @@ export default function App() {
                         <div>
                           <strong>{asset.code}</strong>
                           <span className="muted balance-row__issuer">
-                            {shortenAddress(asset.issuer)}
+                            <AddressDisplay address={asset.issuer} />
                           </span>
                           <span className="muted balance-row__issuer">
-                            {asset.holder === publicKey
-                              ? "Held by connected account"
-                              : `Held by ${shortenAddress(asset.holder)}`}
+                            {asset.holder === publicKey ? (
+                              "Held by connected account"
+                            ) : (
+                              <>
+                                Held by <AddressDisplay address={asset.holder} />
+                              </>
+                            )}
                           </span>
                         </div>
                         <button
@@ -6610,12 +7320,89 @@ export default function App() {
                 )}
               </div>
 
+              <form onSubmit={handleSponsor} className="form">
+                <h3 className="subhead">Sponsor a trustline</h3>
+                <p className="muted">
+                  Pay the reserve for a trustline held by another account.
+                </p>
+                <DestinationPicker
+                  id="sponsor-trustline-account"
+                  label="Sponsored account"
+                  placeholder="G…"
+                  value={sponsorForm.sponsoredAccount}
+                  onChange={(sponsoredAccount) =>
+                    setSponsorForm((previous) => ({
+                      ...previous,
+                      sponsoredAccount,
+                    }))
+                  }
+                  onSelect={(sponsoredAccount) =>
+                    setSponsorForm((previous) => ({
+                      ...previous,
+                      sponsoredAccount,
+                    }))
+                  }
+                  contacts={contacts}
+                  networkId={networkId}
+                  network={activeNetwork}
+                  required
+                />
+                <label className="label" htmlFor="sponsor-trustline-code">
+                  Asset code
+                </label>
+                <input
+                  id="sponsor-trustline-code"
+                  className="input"
+                  value={sponsorForm.code}
+                  onChange={(e) =>
+                    setSponsorForm((previous) => ({
+                      ...previous,
+                      code: e.target.value,
+                    }))
+                  }
+                  placeholder="USDC"
+                  maxLength={12}
+                  required
+                />
+                <label className="label" htmlFor="sponsor-trustline-issuer">
+                  Asset issuer
+                </label>
+                <input
+                  id="sponsor-trustline-issuer"
+                  className="input"
+                  value={sponsorForm.issuer}
+                  onChange={(e) =>
+                    setSponsorForm((previous) => ({
+                      ...previous,
+                      issuer: e.target.value,
+                    }))
+                  }
+                  placeholder="G…"
+                  required
+                />
+                <button
+                  className="btn btn--primary"
+                  type="submit"
+                  disabled={loading === "sponsor" || requireWallet}
+                >
+                  {loading === "sponsor" ? (
+                    <>
+                      <Spinner /> Sponsoring…
+                    </>
+                  ) : (
+                    "Sponsor trustline"
+                  )}
+                </button>
+              </form>
+
               {poolShares.length > 0 && (
                 <div className="section">
                   <h3 className="subhead">Liquidity pool shares</h3>
                   {poolShares.map((row) => (
                     <div key={row.poolId} className="info-box">
-                      <span className="eyebrow">Pool {shortenAddress(row.poolId)}</span>
+                      <span className="eyebrow">
+                        Pool <AddressDisplay address={row.poolId} />
+                      </span>
                       <div className="metadata-grid">
                         <div>
                           <span className="metadata-label">Your shares</span>
@@ -6701,7 +7488,11 @@ export default function App() {
                         <div>
                           <strong>{balance.amount} {balance.code}</strong>
                           <span className="muted balance-row__issuer">
-                            {balance.issuer ? shortenAddress(balance.issuer) : "Native asset"}
+                            {balance.issuer ? (
+                              <AddressDisplay address={balance.issuer} />
+                            ) : (
+                              "Native asset"
+                            )}
                           </span>
                         </div>
                         {balance.clawbackEnabled && balance.issuer === publicKey && (
@@ -7574,7 +8365,8 @@ export default function App() {
                             />
                             <strong>{entry.assetCode}</strong>
                             <span className="muted balance-row__issuer">
-                              {shortenAddress(entry.holder)} · {entry.balance}
+                              <AddressDisplay address={entry.holder} /> ·{" "}
+                              {entry.balance}
                               {entry.limit ? ` / ${entry.limit}` : ""}
                               {entry.sponsor
                                 ? ` · sponsor ${shortenAddress(entry.sponsor)}`
@@ -7698,7 +8490,23 @@ export default function App() {
             </div>
           )}
 
-          {activeTab === "Compose" && <ComposePanel key={`${networkId}:${publicKey ?? ""}`} publicKey={publicKey} />}
+          {activeTab === "Compose" && (
+            <ComposePanel
+              key={`${networkId}:${publicKey ?? ""}`}
+              publicKey={publicKey}
+              networkId={networkId}
+              network={activeNetwork}
+              contacts={contacts}
+            />
+          )}
+
+          {activeTab === "Contacts" && (
+            <ContactsPanel
+              key={contactNetworkKey(networkId, activeNetwork)}
+              networkId={networkId}
+              network={activeNetwork}
+            />
+          )}
 
           {activeTab === "Send" && (
             <div className="section">
@@ -7742,22 +8550,30 @@ export default function App() {
                     </p>
                   </div>
                 )}
-                <label className="label" htmlFor="send-destination">
-                  Destination (G… or M…)
-                </label>
-                <input
+                <DestinationPicker
                   id="send-destination"
-                  className="input"
-                  type="text"
+                  label="Destination (G… or M…)"
                   placeholder="G… or M…"
                   value={sendForm.destination}
-                  onChange={(e) => updateSendForm({ destination: e.target.value })}
+                  onChange={(destination) => updateSendForm({ destination })}
+                  onSelect={(destination, contact) =>
+                    updateSendForm({
+                      destination,
+                      ...(contact?.memo
+                        ? { memoType: contact.memoType, memo: contact.memo }
+                        : {}),
+                    })
+                  }
+                  contacts={contacts}
+                  networkId={networkId}
+                  network={activeNetwork}
                   required
                 />
                 {muxedSendBase && (
                   <p className="muted">
-                    Muxed payment arrives at {shortenAddress(muxedSendBase)} (the
-                    base account).
+                    Muxed payment arrives at{" "}
+                    <AddressDisplay address={muxedSendBase} /> (the base
+                    account).
                   </p>
                 )}
                 <label className="label" htmlFor="send-asset">
@@ -7914,6 +8730,47 @@ export default function App() {
                 </div>
               </form>
 
+              {pendingSaveContact && (
+                <div className="info-box" role="status">
+                  <span className="eyebrow">Save as contact</span>
+                  <p>
+                    Payment submitted to a new destination{" "}
+                    <AddressDisplay address={pendingSaveContact.destination} />.
+                  </p>
+                  <label className="label" htmlFor="save-contact-label">
+                    Contact label
+                  </label>
+                  <input
+                    id="save-contact-label"
+                    className="input"
+                    type="text"
+                    value={pendingSaveContact.label}
+                    onChange={(e) =>
+                      setPendingSaveContact((current) => ({
+                        ...current,
+                        label: e.target.value,
+                      }))
+                    }
+                  />
+                  <div className="section__row">
+                    <button
+                      className="btn btn--primary btn--sm"
+                      type="button"
+                      onClick={() => void handleSavePendingContact()}
+                    >
+                      Save as contact
+                    </button>
+                    <button
+                      className="btn btn--ghost btn--sm"
+                      type="button"
+                      onClick={() => setPendingSaveContact(null)}
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {sendPrepared && (
                 <div className="info-box">
                   <span className="eyebrow">Review payment</span>
@@ -8004,16 +8861,16 @@ export default function App() {
                   <option value="strictReceive">Strict receive — fix the amount received</option>
                 </select>
 
-                <label className="label" htmlFor="path-destination">
-                  Destination
-                </label>
-                <input
+                <DestinationPicker
                   id="path-destination"
-                  className="input"
-                  type="text"
+                  label="Destination"
                   placeholder="G…"
                   value={pathForm.destination}
-                  onChange={(e) => updatePathForm({ destination: e.target.value })}
+                  onChange={(destination) => updatePathForm({ destination })}
+                  onSelect={(destination) => updatePathForm({ destination })}
+                  contacts={contacts}
+                  networkId={networkId}
+                  network={activeNetwork}
                   required
                 />
 
@@ -8860,6 +9717,90 @@ export default function App() {
                   Use custom fee
                 </button>
               </form>
+
+              <form className="form" onSubmit={handleSaveSorobanFeeControls}>
+                <h3 className="subhead">Soroban resource margins and ceiling</h3>
+                <p className="muted">
+                  Contract calls use the fee above, with an optional contract-call
+                  override, safety margins, and a total fee ceiling. Resource fees
+                  come from simulation and include the margin.
+                </p>
+                <label className="label" htmlFor="contract-fee-override">
+                  Contract-call inclusion fee override (stroops)
+                </label>
+                <input
+                  id="contract-fee-override"
+                  className="input"
+                  type="number"
+                  min="1"
+                  step="1"
+                  placeholder="Use the network fee"
+                  value={sorobanFeeControls.contractFee ?? ""}
+                  onChange={(e) =>
+                    setSorobanFeeControls({
+                      ...sorobanFeeControls,
+                      contractFee: e.target.value,
+                    })
+                  }
+                />
+                <label className="label" htmlFor="instruction-margin">
+                  Instruction safety margin (%)
+                </label>
+                <input
+                  id="instruction-margin"
+                  className="input"
+                  type="number"
+                  min="0"
+                  max="100"
+                  step="1"
+                  value={sorobanFeeControls.instructionMarginPercent}
+                  onChange={(e) =>
+                    setSorobanFeeControls({
+                      ...sorobanFeeControls,
+                      instructionMarginPercent: e.target.value,
+                    })
+                  }
+                />
+                <label className="label" htmlFor="resource-margin">
+                  Resource fee safety margin (%)
+                </label>
+                <input
+                  id="resource-margin"
+                  className="input"
+                  type="number"
+                  min="0"
+                  max="100"
+                  step="1"
+                  value={sorobanFeeControls.resourceMarginPercent}
+                  onChange={(e) =>
+                    setSorobanFeeControls({
+                      ...sorobanFeeControls,
+                      resourceMarginPercent: e.target.value,
+                    })
+                  }
+                />
+                <label className="label" htmlFor="fee-ceiling">
+                  Total fee ceiling (stroops)
+                </label>
+                <input
+                  id="fee-ceiling"
+                  className="input"
+                  type="number"
+                  min="1"
+                  step="1"
+                  placeholder="No ceiling"
+                  value={sorobanFeeControls.maxFee ?? ""}
+                  onChange={(e) =>
+                    setSorobanFeeControls({
+                      ...sorobanFeeControls,
+                      maxFee: e.target.value,
+                    })
+                  }
+                />
+                <button className="btn btn--secondary" type="submit">
+                  Save Soroban fee controls
+                </button>
+              </form>
             </div>
           )}
 
@@ -9374,7 +10315,7 @@ export default function App() {
                               <div>
                                 <strong>{row.name ?? "—"}</strong>
                                 <span className="muted balance-row__issuer">
-                                  {shortenAddress(row.address)}
+                                  <AddressDisplay address={row.address} />
                                 </span>
                               </div>
                             </li>
@@ -9466,6 +10407,8 @@ export default function App() {
                         setRegisterForm({ ...registerForm, name: e.target.value });
                         setSimulationFees(null);
                         setSimulatedRegisterKey(null);
+                        setPendingFeeConfirmation(null);
+                        setFeeNotice(null);
                       }}
                     />
                     <label className="label" htmlFor="register-sponsor">
@@ -9479,7 +10422,9 @@ export default function App() {
                         loading === "register" ||
                         loading === "simulate" ||
                         requireWallet ||
-                        !registerSimulationReady ||
+                        !simulationFees ||
+                        simulationFees.error ||
+                        !simulatedRegisterKey ||
                         !canCallContract(contractStatus)
                       }
                     >
@@ -9511,7 +10456,47 @@ export default function App() {
                       )}
                     </button>
                     {!publicKey && <p className="muted">Connect a wallet to sign.</p>}
+                    {simulationFees && !simulationFees.error && !registerSimulationReady && (
+                      <p className="muted">
+                        Inputs or the ledger moved since simulation. Signing will
+                        re-simulate before the wallet opens.
+                      </p>
+                    )}
                   </form>
+                  {feeNotice && (
+                    <div className="info-box info-box--warning" role="alert">
+                      <span className="eyebrow">Fee ceiling</span>
+                      <p className="muted">{feeNotice}</p>
+                    </div>
+                  )}
+                  {pendingFeeConfirmation && (
+                    <div className="info-box info-box--warning" role="alert">
+                      <span className="eyebrow">Fee changed</span>
+                      <p className="muted">
+                        The simulated total fee changed from{" "}
+                        {pendingFeeConfirmation.previous.totalFee ?? "unavailable"}{" "}
+                        to {pendingFeeConfirmation.next.totalFee ?? "unavailable"}{" "}
+                        stroops. Confirm the new fee before signing.
+                      </p>
+                      <div className="section__row">
+                        <button
+                          className="btn btn--primary"
+                          type="button"
+                          onClick={handleConfirmFeeChange}
+                          disabled={loading === "register"}
+                        >
+                          Confirm new fee and sign
+                        </button>
+                        <button
+                          className="btn btn--secondary"
+                          type="button"
+                          onClick={() => setPendingFeeConfirmation(null)}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
                   {simulationFees && (
                     <div className="info-box">
                       <span className="eyebrow">Simulated fees (stroops)</span>
@@ -9545,24 +10530,110 @@ export default function App() {
                               </span>
                             </div>
                             <div>
-                              <span className="metadata-label">Inclusion fee</span>
+                              <span className="metadata-label">Instructions</span>
                               <span className="metadata-value">
-                                {formatSimulationFee(simulationFees.inclusionFee)}
+                                {formatSimulationFee(simulationFees.instructions)}
                               </span>
                             </div>
                             <div>
-                              <span className="metadata-label">Resource fee</span>
+                              <span className="metadata-label">Read bytes</span>
                               <span className="metadata-value">
-                                {formatSimulationFee(simulationFees.resourceFee)}
+                                {formatSimulationFee(simulationFees.readBytes)}
                               </span>
                             </div>
                             <div>
-                              <span className="metadata-label">Total fee</span>
+                              <span className="metadata-label">Write bytes</span>
                               <span className="metadata-value">
-                                {formatSimulationFee(simulationFees.totalFee)}
+                                {formatSimulationFee(simulationFees.writeBytes)}
                               </span>
                             </div>
+                            <div>
+                              <span className="metadata-label">Footprint entries</span>
+                              <span className="metadata-value">
+                                {formatSimulationFee(simulationFees.footprintEntries)}
+                              </span>
+                            </div>
+                            {simulationFees.restorePreamble && (
+                              <div>
+                                <span className="metadata-label">Restore preamble</span>
+                                <span className="metadata-value">
+                                  Required before the call
+                                </span>
+                              </div>
+                            )}
+                            {simulationFees.readOnly ? (
+                              <div>
+                                <span className="metadata-label">Fees</span>
+                                <span className="metadata-value">
+                                  Read-only call — no fee is charged
+                                </span>
+                              </div>
+                            ) : (
+                              <>
+                                <div>
+                                  <span className="metadata-label">Inclusion fee</span>
+                                  <span className="metadata-value">
+                                    {formatSimulationFee(simulationFees.inclusionFee)}
+                                  </span>
+                                </div>
+                                <div>
+                                  <span className="metadata-label">Resource fee</span>
+                                  <span className="metadata-value">
+                                    {formatSimulationFee(simulationFees.resourceFee)}
+                                  </span>
+                                </div>
+                                <div>
+                                  <span className="metadata-label">Total fee</span>
+                                  <span className="metadata-value">
+                                    {formatSimulationFee(simulationFees.totalFee)}
+                                  </span>
+                                </div>
+                                {simulationFees.marginedResourceFee !== undefined && (
+                                  <div>
+                                    <span className="metadata-label">
+                                      Resource fee with margin
+                                    </span>
+                                    <span className="metadata-value">
+                                      {formatSimulationFee(
+                                        simulationFees.marginedResourceFee
+                                      )}
+                                    </span>
+                                  </div>
+                                )}
+                                {simulationFees.marginedTotalFee !== undefined && (
+                                  <div>
+                                    <span className="metadata-label">
+                                      Total fee with margin
+                                    </span>
+                                    <span className="metadata-value">
+                                      {formatSimulationFee(
+                                        simulationFees.marginedTotalFee
+                                      )}
+                                    </span>
+                                  </div>
+                                )}
+                                {simulationFees.refundableFee !== null &&
+                                  simulationFees.refundableFee !== undefined && (
+                                    <div>
+                                      <span className="metadata-label">
+                                        Refundable fee
+                                      </span>
+                                      <span className="metadata-value">
+                                        {simulationFees.refundableFee} stroops
+                                      </span>
+                                    </div>
+                                  )}
+                              </>
+                            )}
                           </div>
+                          {simulationFees.margins && (
+                            <p className="muted">
+                              Margins: {simulationFees.margins.instructionMarginPercent}%
+                              {" "}instructions, {simulationFees.margins.resourceMarginPercent}%
+                              {" "}resource fee
+                              {simulationFees.capped ? " (bounded by network limits)" : ""}
+                            </p>
+                          )}
                           <div>
                             <span className="metadata-label">
                               Authorization entries
@@ -9580,8 +10651,9 @@ export default function App() {
                               </ul>
                             ) : (
                               <p className="muted">
-                                Connected wallet ({shortenAddress(publicKey)}) is
-                                the only signer.
+                                Connected wallet ({" "}
+                                <AddressDisplay address={publicKey} />) is the
+                                only signer.
                               </p>
                             )}
                           </div>
@@ -9597,6 +10669,20 @@ export default function App() {
                     <div className="info-box">
                       <span className="eyebrow">Register tx</span>
                       <code>{lastRegisterTx.hash}</code>
+                      {lastRegisterTx.chargedFee !== undefined && (
+                        <p className="muted">
+                          Charged fee: {lastRegisterTx.chargedFee} stroops
+                        </p>
+                      )}
+                      {lastRegisterTx.refund !== undefined && (
+                        <p className="muted">Refund: {lastRegisterTx.refund} stroops</p>
+                      )}
+                      {lastRegisterTx.retried && (
+                        <p className="muted">
+                          Retried once with a larger resource margin and a fresh
+                          account sequence.
+                        </p>
+                      )}
                       <a
                         href={explorerTxUrl(lastRegisterTx.hash)}
                         target="_blank"
@@ -9610,29 +10696,80 @@ export default function App() {
 
                   <div className="subhead">Sponsor a new account</div>
                   <p className="muted">
-                    Creates the account and its reserve in one transaction:
-                    begin sponsoring, create the account with a starting balance of 0,
-                    then end sponsoring. The new key signs too, so both signatures are
-                    collected before submit.
+                    Builds one onboarding transaction: begin sponsoring, create the
+                    account, optional starting XLM payment, trustlines, data entries,
+                    signer changes, then end sponsoring. The sponsor and the new account
+                    both sign before submit. The sponsor pays the reserve and fees.
                   </p>
                   <form className="form" onSubmit={handleSponsorAccount}>
-                    <label className="label" htmlFor="sponsor-new-account">
-                      New account public key
-                    </label>
-                    <input
+                    <DestinationPicker
                       id="sponsor-new-account"
-                      className="input"
-                      type="text"
+                      label="New account public key"
                       placeholder="G…"
                       value={sponsorForm.newAccount}
-                      onChange={(e) => {
-                        setSponsorForm({
-                          ...sponsorForm,
-                          newAccount: e.target.value,
-                        });
-                        setSponsorDraft(null);
-                      }}
+                      onChange={(newAccount) =>
+                        updateSponsorBundleField({ newAccount })
+                      }
+                      onSelect={(newAccount) =>
+                        updateSponsorBundleField({ newAccount })
+                      }
+                      contacts={contacts}
+                      networkId={networkId}
+                      network={activeNetwork}
                       required
+                    />
+                    <label className="label" htmlFor="sponsor-starting-balance">
+                      Starting XLM payment (optional)
+                    </label>
+                    <input
+                      id="sponsor-starting-balance"
+                      className="input"
+                      type="text"
+                      inputMode="decimal"
+                      placeholder="0"
+                      value={sponsorForm.startingBalance}
+                      onChange={(e) =>
+                        updateSponsorBundleField({ startingBalance: e.target.value })
+                      }
+                    />
+                    <label className="label" htmlFor="sponsor-trustlines">
+                      Trustlines with limits (one per line: CODE:ISSUER:LIMIT)
+                    </label>
+                    <textarea
+                      id="sponsor-trustlines"
+                      className="input"
+                      rows={3}
+                      placeholder="USDC:G…:1000"
+                      value={sponsorForm.trustlines}
+                      onChange={(e) =>
+                        updateSponsorBundleField({ trustlines: e.target.value })
+                      }
+                    />
+                    <label className="label" htmlFor="sponsor-data-entries">
+                      Data entries (one per line: name=value)
+                    </label>
+                    <textarea
+                      id="sponsor-data-entries"
+                      className="input"
+                      rows={2}
+                      placeholder="invoice=paid"
+                      value={sponsorForm.dataEntries}
+                      onChange={(e) =>
+                        updateSponsorBundleField({ dataEntries: e.target.value })
+                      }
+                    />
+                    <label className="label" htmlFor="sponsor-signers">
+                      Signer changes (one per line: G…:weight)
+                    </label>
+                    <textarea
+                      id="sponsor-signers"
+                      className="input"
+                      rows={2}
+                      placeholder="G…:1"
+                      value={sponsorForm.signers}
+                      onChange={(e) =>
+                        updateSponsorBundleField({ signers: e.target.value })
+                      }
                     />
                     <button
                       className="btn btn--secondary"
@@ -9650,10 +10787,36 @@ export default function App() {
                     </button>
                     {sponsorDraft && (
                       <div className="info-box">
-                        <span className="eyebrow">Unsigned envelope</span>
+                        <span className="eyebrow">Onboarding draft</span>
                         <p className="muted">
-                          Have the new account sign this exact XDR, then paste the
-                          signed XDR below. Nothing has been submitted yet.
+                          Reserve locked: {sponsorDraft.reserve?.lockedReserveXlm ?? "—"} XLM
+                          {" "}· Starting payment: {sponsorDraft.reserve?.startingPayment ?? "0.0000000"} XLM
+                          {" "}· Fees: {sponsorDraft.reserve?.feeXlm ?? "—"} XLM.
+                          Sponsor available: {sponsorDraft.preflight?.availableXlm ?? "—"} XLM.
+                          Sequence: {sponsorDraft.sequence} · Operations: {sponsorDraft.operationCount}.
+                        </p>
+                        <div>
+                          <span className="metadata-label">Required signers</span>
+                          <ul>
+                            {(sponsorDraft.requiredSigners || []).map((signer) => (
+                              <li key={signer}>
+                                <code>{shortenAddress(signer)}</code>{" "}
+                                {signer === sponsorDraft.sponsor
+                                  ? "(sponsor)"
+                                  : signer === sponsorDraft.newAccount
+                                    ? "(new account)"
+                                    : ""}{" "}
+                                {(sponsorDraft.collectedSigners || []).includes(signer)
+                                  ? "signed"
+                                  : "waiting for signature"}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                        <p className="muted">
+                          Have each signer sign this exact XDR, paste the signed XDR
+                          below, or connect that account and sign in the wallet. Nothing
+                          is submitted until every required signature verifies.
                         </p>
                         <textarea
                           className="input"
@@ -9667,14 +10830,14 @@ export default function App() {
                       </div>
                     )}
                     <label className="label" htmlFor="sponsor-cosigned-xdr">
-                      Co-signed envelope (base64 XDR)
+                      Signed envelope (base64 XDR)
                     </label>
                     <textarea
                       id="sponsor-cosigned-xdr"
                       className="input"
                       rows={4}
                       spellCheck={false}
-                      placeholder="Paste the XDR signed by the new account"
+                      placeholder="Paste the XDR signed by the new account or sponsor"
                       value={sponsorForm.coSignedXdr}
                       onChange={(e) =>
                         setSponsorForm({
@@ -9683,10 +10846,36 @@ export default function App() {
                         })
                       }
                     />
+                    <div className="section__row">
+                      <button
+                        className="btn btn--secondary"
+                        type="button"
+                        onClick={handleAddSponsorSignature}
+                        disabled={!sponsorDraft || !sponsorForm.coSignedXdr.trim()}
+                      >
+                        Add pasted signature
+                      </button>
+                      <button
+                        className="btn btn--secondary"
+                        type="button"
+                        onClick={handleSponsorCoSignInWallet}
+                        disabled={
+                          loading === "sponsor-cosign" ||
+                          requireWallet ||
+                          !sponsorDraft ||
+                          !sponsorDraft.requiredSigners?.includes(publicKey) ||
+                          sponsorDraft.collectedSigners?.includes(publicKey)
+                        }
+                      >
+                        {loading === "sponsor-cosign"
+                          ? "Waiting for wallet…"
+                          : `Sign in wallet${publicKey ? ` (${shortenAddress(publicKey)})` : ""}`}
+                      </button>
+                    </div>
                     <p className="muted">
                       {sponsorForm.coSignedXdr.trim()
-                        ? `The sponsor signs this co-signed envelope in ${walletName} before it is sent.`
-                        : "A missing second signature is never submitted."}
+                        ? "Add the pasted signature or submit; the signing checks run before anything is sent."
+                        : `The sponsor signs in ${walletName} before this is sent; a missing required signature is never submitted.`}
                     </p>
                     <button
                       className="btn btn--primary"
@@ -9694,8 +10883,13 @@ export default function App() {
                       disabled={
                         loading === "sponsor" ||
                         requireWallet ||
-                        !sponsorForm.newAccount.trim() ||
-                        !sponsorForm.coSignedXdr.trim()
+                        !sponsorDraft ||
+                        !(
+                          sponsorForm.coSignedXdr.trim() ||
+                          sponsorDraft.collectedSigners?.includes(
+                            sponsorDraft.newAccount
+                          )
+                        )
                       }
                     >
                       {loading === "sponsor" ? (
@@ -10130,16 +11324,23 @@ export default function App() {
                             </span>
                           </div>
                           <div className="muted">
-                            {event.type === "register"
-                              ? `${event.name ?? "—"} · ${shortenAddress(event.caller)} · ${
-                                  event.isNew ? "new builder" : "existing"
-                                }`
-                              : event.type === "paused"
-                                ? `paused = ${String(event.paused)}`
-                                : event.type === "moderate_remove" ||
-                                    event.type === "lift_block"
-                                  ? `${shortenAddress(event.address)} · reason ${event.reason}`
-                                  : `topics: ${(event.topics || []).join(" · ")}`}
+                            {event.type === "register" ? (
+                              <>
+                                {event.name ?? "—"} ·{" "}
+                                <AddressDisplay address={event.caller} /> ·{" "}
+                                {event.isNew ? "new builder" : "existing"}
+                              </>
+                            ) : event.type === "paused" ? (
+                              `paused = ${String(event.paused)}`
+                            ) : event.type === "moderate_remove" ||
+                              event.type === "lift_block" ? (
+                              <>
+                                <AddressDisplay address={event.address} /> ·
+                                reason {event.reason}
+                              </>
+                            ) : (
+                              `topics: ${(event.topics || []).join(" · ")}`
+                            )}
                           </div>
                         </li>
                       ))}
@@ -10247,15 +11448,24 @@ export default function App() {
                     {signers.length < 4 && (
                       <div className="section__row">
                         <span className="metadata-label">Add signer</span>
-                        <input
-                          type="text"
+                        <DestinationPicker
+                          id="add-signer-destination"
+                          showLabel={false}
                           placeholder="Signer public key (G...)"
-                          onChange={(e) => handleAddSigner(e.target.value)}
+                          value={signerInput}
+                          onChange={setSignerInput}
+                          onSelect={(destination) => setSignerInput(destination)}
+                          contacts={contacts}
+                          networkId={networkId}
+                          network={activeNetwork}
                         />
                         <button
                           className="btn btn--primary"
                           type="button"
-                          onClick={() => handleAddSigner(signerInput)}
+                          onClick={() => {
+                            handleAddSigner(signerInput);
+                            setSignerInput("");
+                          }}
                           disabled={!signerInput}
                         >
                           Add
@@ -10290,7 +11500,7 @@ export default function App() {
                   </div>
                 )}
               </div>
-              <MultisigCosignPanel walletName={walletName} publicKey={publicKey} onToast={showToast} />
+              <MultisigCosignPanel walletName={walletName} publicKey={publicKey} onToast={showToast} seedXdr={cosignSeed} />
               {!labInfo && !labError && (
                 <p className="muted">Open this tab to probe the backend.</p>
               )}
@@ -10856,20 +12066,35 @@ export default function App() {
                     <option value="received">Received</option>
                   </select>
                 </label>
+                <label className="label">
+                  <input
+                    type="checkbox"
+                    checked={hideLookalikeRows}
+                    onChange={(event) =>
+                      toggleHideLookalikeRows(event.target.checked)
+                    }
+                  />{" "}
+                  Hide marked look-alike rows
+                </label>
               </div>
               <p className="muted">
                 Current cursor: <code>{currentHistoryCursor || "first page"}</code>
               </p>
-              {filteredTransactions.length > 0 ? (
+              {displayedTransactions.length > 0 ? (
                 <div className="tx-list">
-                  {filteredTransactions.map((tx) => {
+                  {displayedTransactions.map((tx) => {
                     const isOutgoing = tx.from === publicKey;
                     const createdAt = formatCreatedAt(tx.created_at);
                     const memo = mapPaymentMemo(tx);
+                    const flag = classifyHistoryRow(tx);
+                    const rowKey = `${networkId}:${publicKey || ""}:${tx.transaction_hash || tx.id || tx.paging_token || ""}:${tx.from || ""}:${tx.to || ""}`;
+                    const dismissed = dismissedLookalikeRows.has(rowKey);
+                    const marked = flag.marked && !dismissed;
+                    const counterparty = counterpartyAddress(tx, publicKey);
                     return (
                       <div
                         key={tx.id}
-                        className={`tx-item tx-item--selectable ${isOutgoing ? "tx-item--out" : "tx-item--in"}`}
+                        className={`tx-item tx-item--selectable ${isOutgoing ? "tx-item--out" : "tx-item--in"}${marked ? " tx-item--lookalike" : ""}`}
                         onClick={() => setSelectedTxHash(tx.transaction_hash)}
                       >
                         <div className="tx-item__direction">
@@ -10886,9 +12111,10 @@ export default function App() {
                           {parseFloat(tx.amount).toLocaleString()} {tx.asset_code || "XLM"}
                         </div>
                         <div className="tx-item__addr muted">
-                          {isOutgoing
-                            ? `To ${shortenAddress(tx.to)}`
-                            : `From ${shortenAddress(tx.from)}`}
+                          {isOutgoing ? "To " : "From "}
+                          <AddressDisplay
+                            address={isOutgoing ? tx.to : tx.from}
+                          />
                         </div>
                         <a
                           href={explorerTxUrl(tx.transaction_hash)}
@@ -10907,6 +12133,58 @@ export default function App() {
                           <span className="metadata-label">{memo.label}</span>
                           <span className="tx-item__memo-value">{memo.value}</span>
                         </div>
+                        {marked && (
+                          <div
+                            className="lookalike-marker"
+                            role="note"
+                            aria-label={flag.accessibleLabel}
+                            onClick={(event) => event.stopPropagation()}
+                          >
+                            <strong>Look-alike destination</strong>{" "}
+                            <span>
+                              This address resembles{" "}
+                              {flag.matches[0]?.label ||
+                                flag.matches[0]?.address ||
+                                "a known contact"}{" "}
+                              but is not the same account. The amount is very
+                              small.
+                            </span>
+                            <button
+                              className="btn btn--ghost btn--sm"
+                              type="button"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                dismissLookalikeRow(rowKey);
+                              }}
+                            >
+                              Dismiss warning
+                            </button>
+                          </div>
+                        )}
+                        <div className="section__row tx-item__actions">
+                          <button
+                            className="btn btn--secondary btn--sm"
+                            type="button"
+                            disabled={marked}
+                            aria-label={
+                              marked
+                                ? `Copy to send disabled: ${flag.accessibleLabel}`
+                                : `Copy ${counterparty || "counterparty"} to Send`
+                            }
+                            title={
+                              marked
+                                ? "Dismiss the look-alike warning before copying to Send."
+                                : undefined
+                            }
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              if (marked) return;
+                              handleCopyToSend(tx);
+                            }}
+                          >
+                            Copy to send
+                          </button>
+                        </div>
                         {createdAt && (
                           <time
                             className="tx-item__time"
@@ -10922,9 +12200,11 @@ export default function App() {
               ) : (
                 !loading && (
                   <p className="muted">
-                    {visibleTransactions.length > 0
-                      ? "No payments match these filters."
-                      : "No payments yet."}
+                    {filteredTransactions.length > 0 && hideLookalikeRows
+                      ? "Look-alike rows are hidden by the setting."
+                      : visibleTransactions.length > 0
+                        ? "No payments match these filters."
+                        : "No payments yet."}
                   </p>
                 )
               )}
@@ -11054,7 +12334,7 @@ export default function App() {
                             <strong>{row.code ?? "code not published"}</strong>
                             {row.issuer && (
                               <span className="muted balance-row__issuer">
-                                {shortenAddress(row.issuer)}
+                                <AddressDisplay address={row.issuer} />
                               </span>
                             )}
                           </div>
@@ -11156,7 +12436,7 @@ export default function App() {
                     <div>
                       <span className="metadata-label">Server</span>
                       <span className="metadata-value">
-                        {shortenAddress(webAuthResult.serverAccount)}
+                        <AddressDisplay address={webAuthResult.serverAccount} />
                       </span>
                     </div>
                     <div>
@@ -11174,7 +12454,7 @@ export default function App() {
                     <div>
                       <span className="metadata-label">Session subject</span>
                       <span className="metadata-value">
-                        {shortenAddress(webAuthResult.session.subject)}
+                        <AddressDisplay address={webAuthResult.session.subject} />
                       </span>
                     </div>
                     <div>
@@ -11262,7 +12542,7 @@ export default function App() {
                       <div>
                         <span className="metadata-label">Source</span>
                         <span className="metadata-value">
-                          {shortenAddress(decodedEnvelope.source)}
+                          <AddressDisplay address={decodedEnvelope.source} />
                         </span>
                       </div>
                       <div>
@@ -11273,6 +12553,8 @@ export default function App() {
                       </div>
                     </div>
                   </div>
+
+                  <SigningRequirementsList requirements={decodedEnvelope.signingRequirements} />
 
                   {decodedEnvelope.operations.map((operation, index) => (
                     <div key={`${operation.type}-${index}`} className="info-box">
@@ -11316,7 +12598,7 @@ export default function App() {
                           <div>
                             <span className="metadata-label">Destination</span>
                             <span className="metadata-value">
-                              {shortenAddress(operation.destination)}
+                              <AddressDisplay address={operation.destination} />
                             </span>
                           </div>
                           <div>
@@ -11356,8 +12638,22 @@ export default function App() {
                         <option key={b.key} value={b.key}>{b.code} · {b.balance}</option>
                       ))}
                     </select>
-                    <label className="label" htmlFor="sac-destination">Destination</label>
-                    <input id="sac-destination" className="input" placeholder="G…" value={sacForm.destination} onChange={(e) => setSacForm({ ...sacForm, destination: e.target.value })} required />
+                    <DestinationPicker
+                      id="sac-destination"
+                      label="Destination"
+                      placeholder="G…"
+                      value={sacForm.destination}
+                      onChange={(destination) =>
+                        setSacForm({ ...sacForm, destination })
+                      }
+                      onSelect={(destination) =>
+                        setSacForm({ ...sacForm, destination })
+                      }
+                      contacts={contacts}
+                      networkId={networkId}
+                      network={activeNetwork}
+                      required
+                    />
                     <label className="label" htmlFor="sac-amount">Amount</label>
                     <input id="sac-amount" className="input" type="number" step="0.0000001" min="0.0000001" value={sacForm.amount} onChange={(e) => setSacForm({ ...sacForm, amount: e.target.value })} required />
                     <button className="btn btn--primary" type="submit" disabled={loading === "sac" || requireWallet}>
@@ -11470,9 +12766,19 @@ export default function App() {
                 Trades that filled offers on the decentralized exchange. This list is
                 separate from payment history.
               </p>
-              {trades.length > 0 ? (
+              <label className="label">
+                <input
+                  type="checkbox"
+                  checked={hideLookalikeRows}
+                  onChange={(event) =>
+                    toggleHideLookalikeRows(event.target.checked)
+                  }
+                />{" "}
+                Hide marked look-alike rows
+              </label>
+              {displayedTrades.length > 0 ? (
                 <div className="tx-list">
-                  {trades.map((trade) => {
+                  {displayedTrades.map((trade) => {
                     const isSeller = trade.base_account === publicKey;
                     const soldAsset = isSeller
                       ? trade.base_asset_code || "XLM"
@@ -11486,9 +12792,14 @@ export default function App() {
                       ? (parseFloat(trade.price.n) / parseFloat(trade.price.d)).toFixed(7)
                       : "—";
                     const tradeTime = formatCreatedAt(trade.ledger_close_time);
+                    const flag = classifyTradeRow(trade);
+                    const counterparty = counterpartyAddress(trade, publicKey);
 
                     return (
-                      <div key={trade.id} className="tx-item">
+                      <div
+                        key={trade.id}
+                        className={`tx-item${flag.marked ? " tx-item--lookalike" : ""}`}
+                      >
                         <div className="tx-item__direction">Trade</div>
                         <div className="tx-item__amount">
                           Sold {parseFloat(soldAmount).toLocaleString()} {soldAsset}
@@ -11499,6 +12810,29 @@ export default function App() {
                         <div className="tx-item__addr muted">
                           Price: {price}
                         </div>
+                        {counterparty && (
+                          <div className="tx-item__addr muted">
+                            Counterparty:{" "}
+                            <AddressDisplay address={counterparty} />
+                          </div>
+                        )}
+                        {flag.marked && (
+                          <div
+                            className="lookalike-marker"
+                            role="note"
+                            aria-label={flag.accessibleLabel}
+                          >
+                            <strong>Look-alike destination</strong>{" "}
+                            <span>
+                              This address resembles{" "}
+                              {flag.matches[0]?.label ||
+                                flag.matches[0]?.address ||
+                                "a known contact"}{" "}
+                              but is not the same account. The amount is very
+                              small.
+                            </span>
+                          </div>
+                        )}
                         <TradeSettlement trade={trade} network={activeNetwork} />
                         {tradeTime && (
                           <time
@@ -11513,7 +12847,13 @@ export default function App() {
                   })}
                 </div>
               ) : (
-                !loading && <p className="muted">No trades yet.</p>
+                !loading && (
+                  <p className="muted">
+                    {trades.length > 0 && hideLookalikeRows
+                      ? "Look-alike trades are hidden by the setting."
+                      : "No trades yet."}
+                  </p>
+                )
               )}
               {tradesNextCursor && (
                 <div className="section__row">
@@ -11572,6 +12912,7 @@ function DecodedEnvelope({ decoded }) {
           </p>
         </div>
       )}
+      <SigningRequirementsList requirements={decoded.signingRequirements} />
       <div className="subhead">
         {decoded.isFeeBump ? "Inner transaction" : "Transaction"}
       </div>

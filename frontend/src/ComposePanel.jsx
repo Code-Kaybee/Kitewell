@@ -1,4 +1,5 @@
 import { useState } from "react";
+import DestinationPicker from "./DestinationPicker.jsx";
 import {
   buildComposedOperation,
   inspectComposedOperations,
@@ -34,7 +35,7 @@ function parseAsset(value) {
   return { isNative: false, code, issuer };
 }
 
-export default function ComposePanel({ publicKey }) {
+export default function ComposePanel({ publicKey, networkId, network, contacts }) {
   const [type, setType] = useState("payment");
   const [draft, setDraft] = useState({});
   const [entries, setEntries] = useState([]);
@@ -116,14 +117,30 @@ export default function ComposePanel({ publicKey }) {
             {Object.entries(labels).map(([key, name]) => <option key={key} value={key}>{name}</option>)}
           </select></label>
           {fields[type].map(([key, label]) => (
-            <label key={key}>{label}
-              <input
+            key === "destination" ? (
+              <DestinationPicker
+                key={key}
+                id={`compose-${type}-${key}`}
+                label={label}
                 value={draft[key] ?? ""}
-                onChange={event => setDraft({ ...draft, [key]: event.target.value })}
-                placeholder={key === "asset" || key === "buyingAsset" ? "XLM or CODE:ISSUER" : undefined}
-                required={!["asset", "buyingAsset", "limit", "value"].includes(key)}
+                onChange={value => setDraft({ ...draft, [key]: value })}
+                onSelect={destination => setDraft({ ...draft, [key]: destination })}
+                contacts={contacts}
+                networkId={networkId}
+                network={network}
+                placeholder="G…, M…, C…, or name*domain"
+                required
               />
-            </label>
+            ) : (
+              <label key={key}>{label}
+                <input
+                  value={draft[key] ?? ""}
+                  onChange={event => setDraft({ ...draft, [key]: event.target.value })}
+                  placeholder={key === "asset" || key === "buyingAsset" ? "XLM or CODE:ISSUER" : undefined}
+                  required={!["asset", "buyingAsset", "limit", "value"].includes(key)}
+                />
+              </label>
+            )
           ))}
           <button type="submit" disabled={entries.length === MAX_COMPOSED_OPERATIONS}>Add operation</button>
         </fieldset>

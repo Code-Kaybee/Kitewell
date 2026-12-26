@@ -1,4 +1,5 @@
 import { StrKey } from "@stellar/stellar-sdk";
+import { normalizeContacts, SECRET_PATTERN } from "./contactValidation.js";
 
 const DATABASE = "kitewell-browser";
 const STORE = "collections";
@@ -20,11 +21,11 @@ const legacyKeys = {
 };
 
 const keyed = new Set(["submitted", "failed", "accountSnapshot"]);
-const known = new Set([...Object.keys(legacyKeys), ...keyed, "contracts", "watchlist", "wallet"]);
+const known = new Set([...Object.keys(legacyKeys), ...keyed, "contracts", "watchlist", "wallet", "contacts"]);
 const sizeOf = (value) => new TextEncoder().encode(JSON.stringify(value)).length;
 const asset = (value) => /^(XLM|[A-Za-z0-9]{1,12}:G[A-Z2-7]{55})$/.test(value);
 const publicAddress = (value) => StrKey.isValidEd25519PublicKey(value) || StrKey.isValidMed25519PublicKey(value);
-const secret = /\bS[A-Z2-7]{55}\b|\b[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{15,}\b|\b(?:token|secret|api[-_ ]?key|authorization|signed[-_ ]?xdr)\s*[:=]/i;
+const secret = SECRET_PATTERN;
 
 function validText(value, length) {
   return typeof value === "string" && value.length <= length && !secret.test(value);
@@ -116,7 +117,31 @@ function normalize(collection, value, now) {
   if (collection === "fee" && ["mode", "p10", "p99", "custom"].includes(value?.source) &&
     typeof value?.stroops === "string" && /^[0-9]{1,19}$/.test(value.stroops) &&
     BigInt(value.stroops) > 0n && BigInt(value.stroops) <= (1n << 63n) - 1n) {
-    return { source: value.source, stroops: BigInt(value.stroops).toString() };
+    const fee = { source: value.source, stroops: BigInt(value.stroops).toString() };
+    const positiveStroops = (input) => {
+      if (input === null) return null;
+      const text = String(input);
+      if (!/^[0-9]{1,19}$/.test(text) || BigInt(text) <= 0n || BigInt(text) > (1n << 63n) - 1n) {
+        throw new Error("Invalid or sensitive browser settings.");
+      }
+      return BigInt(text).toString();
+    };
+    if (value.contractFee !== undefined) {
+      const text = value.contractFee === null ? "" : String(value.contractFee);
+      fee.contractFee = text === "" ? null : positiveStroops(value.contractFee);
+    }
+    for (const field of ["instructionMargin", "resourceMargin"]) {
+      if (value[field] === undefined) continue;
+      if (!Number.isInteger(value[field]) || value[field] < 0 || value[field] > 100) {
+        throw new Error("Invalid or sensitive browser settings.");
+      }
+      fee[field] = value[field];
+    }
+    if (value.maxFee !== undefined) {
+      const text = value.maxFee === null ? "" : String(value.maxFee);
+      fee.maxFee = text === "" ? null : positiveStroops(value.maxFee);
+    }
+    return fee;
   }
   if (collection === "customNetwork" && validText(value?.label, 80) && value.label.trim() &&
     validText(value?.passphrase, 120) && value.passphrase.trim() &&
@@ -134,6 +159,7 @@ function normalize(collection, value, now) {
     }
     return { destination, ...(value.assetKey ? { assetKey: value.assetKey } : {}) };
   }
+  if (collection === "contacts") return normalizeContacts(value, now);
   if (collection === "submitted" || collection === "failed") return validLog(value, collection, now);
   if (collection === "accountSnapshot") return validSnapshot(value, now);
   if (collection === "contracts") return validContracts(value);
@@ -150,6 +176,10 @@ function identity(collection, key = "") {
   } else if (collection === "watchlist") {
     if (!NETWORK_IDS.has(key) && !(typeof key === "string" && key.startsWith("CUSTOM:") && key.length <= 2048)) {
       throw new Error("Invalid watch list network.");
+    }
+  } else if (collection === "contacts") {
+    if (!NETWORK_IDS.has(key) && !(typeof key === "string" && key.startsWith("CUSTOM:") && key.length <= 2048)) {
+      throw new Error("Invalid contacts network.");
     }
   } else if (key) throw new Error("Settings do not belong to a wallet.");
   return `${collection}:${key}`;
@@ -417,9 +447,13 @@ export function createPersistentStore({ indexedDB, legacy, channel, now = Date.n
     return update("watchlist", network, () => entries);
   }
 
+  function writeContacts(network, entries) {
+    return update("contacts", network, () => entries);
+  }
+
   return {
     open, snapshot, writeSetting, append, keys, saveSnapshot, summary, previewImport, importFile, clear,
-    writeWatchlist,
+    writeWatchlist, writeContacts,
     read: async (...args) => { await open(); return snapshot(...args); },
     exportFile: () => JSON.stringify({ format: "kitewell-browser", version: VERSION, rows: [...cache.values()] }, null, 2),
     message: () => message,

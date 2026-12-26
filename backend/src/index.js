@@ -1,24 +1,38 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { createApp } from "./app.js";
-import { resolveNetwork } from "./networkConfig.js";
+import { loadConfig, loadConfigOrThrow, configToEnv, printableConfig } from "./config.js";
 import { openAndMigrate } from "./store/index.js";
 import { startIndexerFromEnv } from "./indexer.js";
 
-const PORT = Number(process.env.PORT) || 8787;
+if (process.argv.includes("--print-config")) {
+  const { config, problems } = loadConfig(process.env);
+  if (problems.length > 0) {
+    console.error(
+      `Kitewell configuration is invalid:\n${problems.map((p) => `  - ${p}`).join("\n")}`,
+    );
+    process.exit(1);
+  }
+  console.log(JSON.stringify(printableConfig(config), null, 2));
+  process.exit(0);
+}
 
-/** Bad configuration is fatal: fail fast instead of serving with a guess. */
-let network;
+/** Invalid configuration is fatal: print every problem in one message. */
+let config;
 try {
-  network = resolveNetwork(process.env);
+  config = loadConfigOrThrow(process.env);
 } catch (err) {
   console.error(`Kitewell backend cannot start: ${err.message}`);
   process.exit(1);
 }
 
+const PORT = config.port;
+const network = config.network;
+const effectiveEnv = configToEnv(config);
+
 let store;
 let migration;
 try {
-  ({ store, migration } = await openAndMigrate(process.env));
+  ({ store, migration } = await openAndMigrate(effectiveEnv));
 } catch (err) {
   console.error(`Kitewell backend cannot start: ${err.message}`);
   process.exit(1);
@@ -26,7 +40,7 @@ try {
 
 let app;
 try {
-  app = createApp({ store });
+  app = createApp({ store, config });
   if (app.locals.sponsorService) await app.locals.sponsorService.ready();
 } catch (err) {
   console.error(`Kitewell backend cannot start: ${err.message}`);
@@ -34,7 +48,12 @@ try {
   process.exit(1);
 }
 const rpc = new StellarSdk.rpc.Server(network.sorobanRpcUrl);
-const indexer = startIndexerFromEnv({ store, env: process.env, rpc, network: network.network });
+const indexer = startIndexerFromEnv({
+  store,
+  env: { ...process.env, ...effectiveEnv },
+  rpc,
+  network: network.network,
+});
 
 const server = app.listen(PORT, () => {
   console.log(`Kitewell backend listening on http://localhost:${PORT}`);

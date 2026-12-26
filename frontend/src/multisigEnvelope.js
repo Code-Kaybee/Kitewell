@@ -1,11 +1,18 @@
 /**
  * Multi-sig envelope co-signing: inspect a pasted envelope, add the connected
  * Freighter account's signature without dropping existing ones, and submit once
- * the medium threshold is met. Kept separate from freighter.js so it loads on
- * its own.
+ * every account the transaction needs has signatures worth the threshold its
+ * operations require (see signingRequirements.js). Kept separate from
+ * freighter.js so it loads on its own.
  */
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { getActiveNetwork, getActiveNetworkId } from "./network";
+import {
+  accountsCreatedInTransaction,
+  deriveSigningRequirements,
+  evaluateSigningRequirements,
+  requiredAccountIds,
+} from "./signingRequirements";
 import { assertWalletNetwork, signTransactionWithWallet } from "./walletAdapter";
 import { rememberSignedSubmission } from "./inflightStore";
 import { submitClassicTransaction } from "./classicPipeline";
@@ -183,14 +190,64 @@ function assertSummaryOnLabNetwork(summary) {
 }
 
 /**
- * Load the envelope's source account and report which of its signers already
- * signed and which thresholds are met.
+ * Load every account whose signatures the transaction needs (the source and
+ * any per-operation sources) keyed by id. An account created earlier in the
+ * same transaction has no record yet and is left out.
  */
-export async function inspectMultisigEnvelope(envelopeXdr, publicKey = null) {
-  const transaction = parseMultisigEnvelope(envelopeXdr);
+async function loadRequiredAccounts(requirements, primary = null) {
+  const created = accountsCreatedInTransaction(requirements);
+  const server = getServer();
+  const records = {};
+  if (primary) records[primary.id] = primary.record;
+  for (const id of requiredAccountIds(requirements)) {
+    if (id in records) continue;
+    try {
+      records[id] = await server.loadAccount(id);
+    } catch (error) {
+      if (created.has(id) && error?.response?.status === 404) continue;
+      throw error;
+    }
+  }
+  return records;
+}
+
+/**
+ * Evaluate an envelope's signatures against the derived requirement of each
+ * account, and keep the source-account summary the panel lists.
+ */
+async function summarizeWithRequirements(transaction, publicKey) {
   const account = await getServer().loadAccount(transaction.source);
   const summary = summarizeEnvelopeSignatures(transaction, account, publicKey);
   assertSummaryOnLabNetwork(summary);
+
+  const requirements = deriveSigningRequirements(transaction);
+  const records = await loadRequiredAccounts(requirements, {
+    id: transaction.source,
+    record: account,
+  });
+  const evaluation = evaluateSigningRequirements(requirements, records, {
+    connectedKey: publicKey,
+    transaction,
+  });
+  const sourceRow = evaluation.accounts.find((row) => row.account === transaction.source);
+
+  return {
+    ...summary,
+    requirements: evaluation,
+    required: sourceRow
+      ? { level: sourceRow.level, threshold: sourceRow.threshold, met: sourceRow.met }
+      : null,
+    canSubmit: evaluation.satisfied,
+  };
+}
+
+/**
+ * Load the envelope's accounts and report which signers already signed,
+ * which thresholds are met, and what each account's operations require.
+ */
+export async function inspectMultisigEnvelope(envelopeXdr, publicKey = null) {
+  const transaction = parseMultisigEnvelope(envelopeXdr);
+  const summary = await summarizeWithRequirements(transaction, publicKey);
   return {
     ...summary,
     source: transaction.source,
@@ -226,11 +283,13 @@ export async function addSignatureToEnvelopeWithFreighter(envelopeXdr, publicKey
   await assertFreighterNetworkMatches();
 
   const before = await inspectMultisigEnvelope(envelopeXdr, publicKey);
-  const row = before.signers.find((signer) => signer.key === publicKey);
-  if (!row) {
-    throw new Error("The connected account is not a signer on this envelope's source account.");
+  const rows = before.requirements.accounts.filter((account) =>
+    account.signers.some((signer) => signer.key === publicKey)
+  );
+  if (rows.length === 0) {
+    throw new Error("The connected account is not a signer on any account this envelope needs.");
   }
-  if (row.signed) {
+  if (rows.every((account) => account.signers.find((signer) => signer.key === publicKey).signed)) {
     throw new Error("The connected account has already signed this envelope.");
   }
 
@@ -241,9 +300,7 @@ export async function addSignatureToEnvelopeWithFreighter(envelopeXdr, publicKey
   }
   const merged = mergeEnvelopeSignatures(original, signed);
 
-  const account = await getServer().loadAccount(merged.source);
-  const summary = summarizeEnvelopeSignatures(merged, account, publicKey);
-  assertSummaryOnLabNetwork(summary);
+  const summary = await summarizeWithRequirements(merged, publicKey);
   return {
     ...summary,
     source: merged.source,
@@ -252,13 +309,24 @@ export async function addSignatureToEnvelopeWithFreighter(envelopeXdr, publicKey
   };
 }
 
-/** Submit a multi-sig envelope once its signatures meet the medium threshold. */
+/**
+ * Submit a multi-sig envelope once every account it needs has signatures
+ * worth the threshold its operations require (low for bump-sequence and
+ * allow-trust, high for signer/threshold changes and merges, medium
+ * otherwise). The error names each account that is short.
+ */
 export async function submitMultisigEnvelope(envelopeXdr) {
   const summary = await inspectMultisigEnvelope(envelopeXdr);
-  if (!summary.meets.medium) {
-    throw new Error(
-      `Signature weight ${summary.totalWeight} is below the medium threshold (${summary.thresholds.medium}).`
-    );
+  const { requirements } = summary;
+  if (!summary.canSubmit) {
+    const short = requirements.accounts
+      .filter((row) => !row.met)
+      .map(
+        (row) =>
+          `${row.account} has signature weight ${row.signedWeight}, below its ${row.level} threshold (${row.needed})`
+      );
+    requirements.unknown.forEach((id) => short.push(`${id} could not be loaded`));
+    throw new Error(`Not enough signatures to submit: ${short.join("; ")}.`);
   }
   const signed = parseMultisigEnvelope(summary.xdr);
   const lab = getActiveNetwork();

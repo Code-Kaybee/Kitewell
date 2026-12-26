@@ -13,6 +13,9 @@ export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, import.meta.dirname, "VITE_");
   const csp = {
     apiBase: env.VITE_API_BASE,
+    // A production build without VITE_API_BASE has backend features disabled,
+    // so its policy does not allow the dev localhost backend either.
+    fallbackApiBase: mode === "production" ? null : "http://localhost:8787",
     anyHttps: env.VITE_CSP_PRESET_HOSTS_ONLY !== "true",
     walletConnect: Boolean(env.VITE_WALLETCONNECT_PROJECT_ID),
   };

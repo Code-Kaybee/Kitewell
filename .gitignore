@@ -3,6 +3,11 @@ dist
 dist-ssr
 *.local
 target
+
+# Local environment files (created from .env.example by the bootstrap script)
+.env
+backend/.env
+frontend/.env
 backend/sponsor.sqlite*
 
 # Editor directories and files

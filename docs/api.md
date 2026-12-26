@@ -2,6 +2,32 @@
 
 Base URL: `http://localhost:8787` (default).
 
+## Parameter validation
+
+Every route's path and query parameters are validated by one declarative layer
+(`backend/src/routeValidation.js`, `ROUTE_SCHEMAS`). The route table is plain
+data and can be read by a spec or documentation generator.
+
+- Address, pagination, network and cursor rules reuse `addressValidate.js`,
+  `paginationParams.js` and `networkConfig.js`.
+- Invalid input returns `400` with the shared error shape:
+  `{ "error": { "code": "invalid_limit", "message": "..." } }`.
+- Unknown query parameters are **rejected** with `code: "unknown_query"` on
+  every route. They are never ignored silently.
+- `limit` must be a whole number inside the route's bounds; negative,
+  fractional, non-numeric and oversized values are rejected.
+- `cursor` is trimmed, limited to 256 characters and checked for allowed
+  characters before it reaches Horizon.
+- Validation failures never call Horizon or Soroban RPC.
+
+`GET /api/payments/:address` accepts `limit` 1–50 (default 15) and a cursor
+matching `[A-Za-z0-9._-]+`. `GET /api/registry/builders` accepts `start`
+0–4294967295 (default 0) and `limit` 1–50 (default 10).
+`GET /api/registry/events` accepts `limit` 1–200 (default 50), a cursor,
+`kind` (1–64 characters) and an Ed25519 `address`. The stream route accepts
+`types` as a comma-separated list of `payments` and/or `effects`, a numeric
+Horizon `cursor` (`123` or `123-0`) and `network`.
+
 ## Fee-bump sponsorship
 
 The optional sponsor is enabled only with `SPONSOR_SEED` and a valid `KITEWELL_CONTRACT_ID`. The server requires Node.js 22.13+ for its SQLite decision ledger. At startup it checks that Horizon reports the configured network passphrase and that its funded sponsor account can be read. The seed is never returned or logged. See `backend/.env.example` for policy ceilings and quota settings.
@@ -327,8 +353,8 @@ Loads an account from the selected network's Horizon and returns balances.
 
 | Status | Body | When |
 |--------|------|------|
-| 400 | `{ "error": "Invalid Stellar public key" }` | Bad address format |
-| 400 | `{ "error": "Unsupported network \"…\". Supported networks: TESTNET, FUTURENET." }` | Unknown `network` |
+| 400 | `{ "error": { "code": "invalid_address", "message": "Invalid Stellar public key" } }` | Bad address format |
+| 400 | `{ "error": { "code": "unsupported_network", "message": "Unsupported network \"…\". Supported networks: TESTNET, FUTURENET." } }` | Unknown `network` |
 | 404 | `{ "error": "Account not found on Testnet. Fund with Friendbot first." }` | Account doesn't exist on the selected network |
 | 502 | `{ "error": "Horizon request failed", "detail": "…" }` | Horizon unreachable |
 
@@ -487,8 +513,10 @@ GET /api/payments/GABC…?limit=15&cursor=9876543210-0
 
 | Status | Body | When |
 |--------|------|------|
-| 400 | `{ "error": "Invalid Stellar public key" }` | Bad address format |
-| 400 | `{ "error": "Unsupported network \"…\". Supported networks: TESTNET, FUTURENET." }` | Unknown `network` |
+| 400 | `{ "error": { "code": "invalid_address", "message": "Invalid Stellar public key" } }` | Bad address format |
+| 400 | `{ "error": { "code": "unsupported_network", "message": "Unsupported network \"…\". Supported networks: TESTNET, FUTURENET." } }` | Unknown `network` |
+| 400 | `{ "error": { "code": "limit_out_of_range", "message": "limit must be between 1 and 50" } }` | `limit` outside 1–50 or not a whole number |
+| 400 | `{ "error": { "code": "invalid_cursor", "message": "Invalid cursor" } }` | Cursor too long or has unsupported characters |
 | 400 | `{ "error": "Invalid cursor" }` | Horizon rejected the `cursor` (HTTP 400) |
 | 502 | `{ "error": "Could not load payments", "detail": "…" }` | Horizon unreachable |
 

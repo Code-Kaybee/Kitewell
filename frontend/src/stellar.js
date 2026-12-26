@@ -10,10 +10,17 @@ import {
   isFriendbotAvailable,
   getNetworkById,
 } from "./network";
-import { formatStroops, parseXlmToStroops } from "./accountReserve";
+import {
+  DEFAULT_BASE_RESERVE_STROOPS,
+  formatStroops,
+  parseXlmToStroops,
+} from "./accountReserve";
 import { paymentMemoFields } from "./paymentMemo";
 import { ORDER_BOOK_LEVELS, orderBookView } from "./orderBook";
-import { mapOutgoingSponsorships } from "./outgoingSponsorships";
+import {
+  groupOutgoingSponsorships,
+  mapOutgoingSponsorships,
+} from "./outgoingSponsorships";
 
 /** Shown in the lab panel when Horizon asks the client to slow down. */
 export const HORIZON_SLOWDOWN_MESSAGE =
@@ -1183,13 +1190,44 @@ export function buildManageSellOffer({
 /**
  * Load the reserves this account is sponsoring for other accounts and
  * entries. Horizon indexes the operation history, so the read stays a plain
- * read-only pagination; the mapper turns each sponsoring transaction into one
- * row and drops sponsorships this account received from someone else.
+ * read-only pagination; the mapper groups sponsoring transactions by
+ * sponsored account with locked reserve totals and drops sponsorships this
+ * account received from someone else.
  *
  * @param {string} publicKey connected account (G…)
- * @returns {Promise<Array<{ sponsoredAccount: string, entryType: string }>>}
+ * @param {{ baseReserveInStroops?: string|number }} [options]
+ * @returns {Promise<Array<{ sponsoredAccount: string, entries: Array<object>,
+ *   entryCount: number, lockedReserveInStroops: string,
+ *   lockedReserveXlm: string }>>}
  */
-export async function getOutgoingSponsorships(publicKey) {
+export async function getOutgoingSponsorships(publicKey, options = {}) {
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+    throw new Error("Connect a valid Freighter address first.");
+  }
+
+  const page = await getServer()
+    .operations()
+    .forAccount(publicKey)
+    .order("desc")
+    .limit(200)
+    .call();
+
+  let baseReserveInStroops = options.baseReserveInStroops;
+  if (baseReserveInStroops === undefined || baseReserveInStroops === null) {
+    try {
+      baseReserveInStroops = await getLatestBaseReserve();
+    } catch {
+      baseReserveInStroops = DEFAULT_BASE_RESERVE_STROOPS;
+    }
+  }
+
+  return groupOutgoingSponsorships(page.records || [], publicKey, {
+    baseReserveInStroops,
+  });
+}
+
+/** Flat outgoing sponsorship rows for callers that do not need grouping. */
+export async function getOutgoingSponsorshipRows(publicKey) {
   if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
     throw new Error("Connect a valid Freighter address first.");
   }

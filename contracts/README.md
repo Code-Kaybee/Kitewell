@@ -149,7 +149,11 @@ stellar contract build --manifest-path contracts/kitewell/Cargo.toml
 
 ## Deploy (Testnet)
 
-With the [Stellar CLI](https://developers.stellar.org/docs/tools/cli):
+Quick path: `bash scripts/dev-bootstrap.sh --deploy` builds the Wasm, creates a
+funded Testnet identity, deploys the registry, runs `init(admin)` and writes
+`KITEWELL_CONTRACT_ID` into `backend/.env`. Use `--dry-run` to preview it.
+
+Manual path with the [Stellar CLI](https://developers.stellar.org/docs/tools/cli):
 
 ```bash
 stellar contract deploy \

@@ -74,6 +74,12 @@ function transactionAccountIds(transaction) {
   return [...ids];
 }
 
+function isSignerOf(account, key) {
+  return Boolean(account?.signers?.some(
+    (signer) => signer.key === key && Number(signer.weight) > 0
+  ));
+}
+
 function serializeSignature(signature) {
   return {
     hint: Buffer.from(signature.hint()).toString("hex"),
@@ -422,21 +428,44 @@ export function createMultisigProposalService({
     });
   }
 
+  // Only finished rows may make room: terminal ones, or ones past their
+  // deadline that pruning has not marked yet. Live proposals are never evicted.
+  function isEvictable(row, time) {
+    return TERMINAL_STATES.has(row.state) ||
+      (row.state !== "submitted" && row.deadlineAt <= time);
+  }
+
   async function enforceCapacity(txStore, sourceAccount) {
+    const time = now();
     const rows = proposalRows(txStore);
     const accountRows = rows.filter((row) => row.sourceAccount === sourceAccount);
+    const victims = [];
     while (
       accountRows.length >= maxPerAccount ||
       rows.length >= maxProposals
     ) {
       const sourceIsFull = accountRows.length >= maxPerAccount;
-      const pool = proposalEvictionOrder(sourceIsFull ? accountRows : rows);
+      const pool = proposalEvictionOrder(
+        (sourceIsFull ? accountRows : rows).filter((row) => isEvictable(row, time))
+      );
       const victim = pool[0];
-      if (!victim) break;
-      txStore.delete(`${MULTISIG_PROPOSAL_PREFIX}${victim.id}`);
+      if (!victim) {
+        throw Object.assign(
+          new Error(
+            sourceIsFull
+              ? "This account already has the maximum number of open multisig proposals."
+              : "The multisig proposal store is full. Try again later."
+          ),
+          { status: 429 }
+        );
+      }
+      victims.push(victim);
       rows.splice(rows.findIndex((row) => row.id === victim.id), 1);
       const index = accountRows.findIndex((row) => row.id === victim.id);
       if (index >= 0) accountRows.splice(index, 1);
+    }
+    for (const victim of victims) {
+      txStore.delete(`${MULTISIG_PROPOSAL_PREFIX}${victim.id}`);
     }
   }
 
@@ -448,11 +477,12 @@ export function createMultisigProposalService({
     const transaction = normalizeEnvelope(xdr, selectedNetwork.passphrase);
     const inner = transactionInner(transaction);
     const accounts = await accountsFor(transaction, selectedNetwork.network);
-    if (!accounts.some((account) => account.signers?.some(
-      (signer) => signer.key === subject && signer.weight > 0
-    ))) {
+    // The proposal is filed under the transaction source, so the creator must
+    // be a signer of that account; signing for an operation source is not enough.
+    const sourceAccount = accounts.find((account) => account.id === inner.source);
+    if (!isSignerOf(sourceAccount, subject)) {
       throw Object.assign(
-        new Error("The authenticated account is not a signer for this transaction."),
+        new Error("The authenticated account is not a signer for this transaction's source account."),
         { status: 403 }
       );
     }
@@ -530,7 +560,23 @@ export function createMultisigProposalService({
     const rows = proposalRows(store)
       .filter((proposal) => proposal.network === selectedNetwork.network);
     const visible = [];
+    // Load each distinct source account once and only present the proposals
+    // the caller could see, instead of reloading signer sets for every row.
+    const sourceSigner = new Map();
     for (const proposal of rows) {
+      if (!sourceSigner.has(proposal.sourceAccount)) {
+        let allowed = false;
+        try {
+          allowed = isSignerOf(
+            await serverFor(selectedNetwork.network).loadAccount(proposal.sourceAccount),
+            subject
+          );
+        } catch (error) {
+          if (error?.response?.status !== 404) throw error;
+        }
+        sourceSigner.set(proposal.sourceAccount, allowed);
+      }
+      if (!sourceSigner.get(proposal.sourceAccount)) continue;
       const summary = await present(proposal, selectedNetwork.network);
       if (summary.signers.some((signer) => signer.key === subject && signer.weight > 0)) {
         visible.push(summary);
@@ -640,20 +686,29 @@ export function createMultisigProposalService({
   }
 
   async function submit({ subject, network, id }) {
+    const isSigner = (summary) =>
+      summary.signers.some((signer) => signer.key === subject && signer.weight > 0);
+    const notSigner = () => Object.assign(
+      new Error("The authenticated account is not a signer for this proposal."),
+      { status: 403 }
+    );
     const existingPromise = submitting.get(id);
-    if (existingPromise) return existingPromise;
+    if (existingPromise) {
+      // A shared in-flight submit must not hand its result to a non-signer.
+      const shared = await existingPromise;
+      if (shared && !isSigner(shared)) throw notSigner();
+      return shared;
+    }
     const run = async () => {
       await prune();
       const proposal = getProposal(store, id);
       if (!proposal || proposal.network !== network) return null;
-      if (proposal.state === "applied" || proposal.state === "failed" || proposal.state === "expired") {
-        return present(proposal, network);
-      }
       const transaction = rebuildEnvelope(proposal);
       const accounts = await accountsFor(transaction, network);
       const summary = summarize(proposal, transaction, accounts, now());
-      if (!summary.signers.some((signer) => signer.key === subject && signer.weight > 0)) {
-        throw Object.assign(new Error("The authenticated account is not a signer for this proposal."), { status: 403 });
+      if (!isSigner(summary)) throw notSigner();
+      if (proposal.state === "applied" || proposal.state === "failed" || proposal.state === "expired") {
+        return present(proposal, network);
       }
       if (summary.state === "expired") {
         proposal.state = "expired";

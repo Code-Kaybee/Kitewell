@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import SigningRequirementsList from "./SigningRequirementsList";
 import {
   inspectMultisigEnvelope,
   addSignatureToEnvelopeWithFreighter,
@@ -11,8 +12,13 @@ import {
   deleteStoredMultisigProposal,
 } from "./multisigEnvelope";
 
-/** Paste a multi-sig envelope, co-sign it with the connected wallet, submit at medium threshold. */
-export default function MultisigCosignPanel({ publicKey, onToast, walletName = "Freighter" }) {
+/**
+ * Paste a multi-sig envelope, co-sign it with the connected wallet, and submit
+ * once every account it needs meets the threshold its operations require.
+ * `seedXdr` is an envelope handed off by a flow the connected key could not
+ * fully authorise.
+ */
+export default function MultisigCosignPanel({ publicKey, onToast, walletName = "Freighter", seedXdr = null }) {
   const [xdr, setXdr] = useState("");
   const [summary, setSummary] = useState(null);
   const [busy, setBusy] = useState("");
@@ -83,8 +89,24 @@ export default function MultisigCosignPanel({ publicKey, onToast, walletName = "
       onToast?.("Proposal deleted.");
     });
 
+  const seeded = useRef(null);
+  useEffect(() => {
+    if (!seedXdr || seeded.current === seedXdr) return;
+    seeded.current = seedXdr;
+    setXdr(seedXdr);
+    inspect(seedXdr);
+    // Only a new hand-off re-inspects; `inspect` is recreated every render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [seedXdr]);
+
+  const myRows = (summary?.requirements?.accounts ?? []).filter((account) =>
+    account.signers.some((signer) => signer.key === publicKey)
+  );
   const me = summary?.signers.find((s) => s.key === publicKey);
-  const canSign = Boolean(publicKey && me && !me.signed);
+  const canSign = Boolean(
+    publicKey &&
+      myRows.some((account) => !account.signers.find((signer) => signer.key === publicKey).signed)
+  );
 
   return (
     <div className="section" id="multisig-cosign-section">
@@ -242,7 +264,15 @@ export default function MultisigCosignPanel({ publicKey, onToast, walletName = "
             {summary.meets.medium ? "met" : "not met"}, high ({summary.thresholds.high}):{" "}
             {summary.meets.high ? "met" : "not met"}
           </p>
-          {publicKey && !me && (
+          {summary.required && (
+            <p>
+              This envelope needs the <strong>{summary.required.level}</strong> threshold (
+              {summary.required.threshold}) on its source account:{" "}
+              {summary.required.met ? "met" : "not met"}.
+            </p>
+          )}
+          <SigningRequirementsList requirements={summary.requirements} />
+          {publicKey && !me && myRows.length === 0 && (
             <p className="muted">The connected account is not a signer on this envelope.</p>
           )}
           <div className="section__row">
@@ -262,7 +292,7 @@ export default function MultisigCosignPanel({ publicKey, onToast, walletName = "
             </button>
             <button
               type="button"
-              disabled={!summary.meets.medium || busy}
+              disabled={!summary.canSubmit || busy}
               onClick={() =>
                 run("submit", async () => {
                   const result = await submitMultisigEnvelope(summary.xdr);

@@ -284,7 +284,7 @@ test("proposal authorization refreshes signer membership and threshold before su
   assert.equal(submitTransaction.mock.callCount(), 0);
 });
 
-test("proposal capacity evicts deterministically and expiry pruning retains then removes terminal rows", async () => {
+test("proposal capacity rejects when full, evicts only terminal rows, and expiry pruning retains then removes terminal rows", async () => {
   const store = createMemoryStore();
   const accounts = new Map([[source.publicKey(), makeAccount(source.publicKey(), [source], 1)]]);
   let now = 1_800_000_000_000;
@@ -313,6 +313,24 @@ test("proposal capacity evicts deterministically and expiry pruning retains then
       description: "second",
     });
     now += 1;
+    // A full account rejects the new proposal; live rows are never evicted.
+    await assert.rejects(
+      service.create({
+        subject: source.publicKey(),
+        network: "TESTNET",
+        xdr: transaction().toXDR(),
+        description: "rejected",
+      }),
+      (error) => error.status === 429
+    );
+    assert.equal(store.range({ prefix: MULTISIG_PROPOSAL_PREFIX }).length, 2);
+    assert.ok(store.get(`${MULTISIG_PROPOSAL_PREFIX}${first.id}`));
+    assert.ok(store.get(`${MULTISIG_PROPOSAL_PREFIX}${second.id}`));
+
+    // A terminal row is the only thing that makes room.
+    const finished = store.get(`${MULTISIG_PROPOSAL_PREFIX}${first.id}`);
+    finished.state = "failed";
+    store.put(`${MULTISIG_PROPOSAL_PREFIX}${first.id}`, finished);
     const third = await service.create({
       subject: source.publicKey(),
       network: "TESTNET",
@@ -325,6 +343,9 @@ test("proposal capacity evicts deterministically and expiry pruning retains then
     assert.ok(store.get(`${MULTISIG_PROPOSAL_PREFIX}${second.id}`));
     assert.ok(store.get(`${MULTISIG_PROPOSAL_PREFIX}${third.id}`));
 
+    const done = store.get(`${MULTISIG_PROPOSAL_PREFIX}${second.id}`);
+    done.state = "applied";
+    store.put(`${MULTISIG_PROPOSAL_PREFIX}${second.id}`, done);
     const expiring = await service.create({
       subject: source.publicKey(),
       network: "TESTNET",
@@ -340,6 +361,117 @@ test("proposal capacity evicts deterministically and expiry pruning retains then
     now += MULTISIG_TERMINAL_RETENTION_MS + 1;
     await service.prune();
     assert.equal(store.get(`${MULTISIG_PROPOSAL_PREFIX}${expiring.id}`), undefined);
+  } finally {
+    service.close();
+    await store.close();
+  }
+});
+
+test("a signer of only an operation source cannot file a proposal under the transaction source", async () => {
+  const store = createMemoryStore();
+  const accounts = new Map([
+    [source.publicKey(), makeAccount(source.publicKey(), [source], 1)],
+    [outsider.publicKey(), makeAccount(outsider.publicKey(), [outsider], 1)],
+  ]);
+  const service = createMultisigProposalService({
+    store,
+    serverFor: () => createHorizon(accounts),
+    resolveNetwork: resolveRequestNetwork,
+    pruneIntervalMs: 1_000_000,
+  });
+  try {
+    const tx = new StellarSdk.TransactionBuilder(
+      new StellarSdk.Account(source.publicKey(), "1"),
+      { fee: "100", networkPassphrase: PASSPHRASE }
+    )
+      .addOperation(
+        StellarSdk.Operation.payment({
+          source: outsider.publicKey(),
+          destination: destination.publicKey(),
+          asset: StellarSdk.Asset.native(),
+          amount: "1",
+        })
+      )
+      .setTimebounds(0, 0)
+      .build();
+    await assert.rejects(
+      service.create({ subject: outsider.publicKey(), network: "TESTNET", xdr: tx.toXDR() }),
+      (error) => error.status === 403
+    );
+    assert.equal(store.range({ prefix: MULTISIG_PROPOSAL_PREFIX }).length, 0);
+
+    const created = await service.create({
+      subject: source.publicKey(),
+      network: "TESTNET",
+      xdr: tx.toXDR(),
+    });
+    assert.equal(created.sourceAccount, source.publicKey());
+  } finally {
+    service.close();
+    await store.close();
+  }
+});
+
+test("submit checks the signer before returning a terminal proposal and list hides other accounts", async () => {
+  const store = createMemoryStore();
+  const accounts = new Map([
+    [source.publicKey(), makeAccount(source.publicKey(), [source], 1)],
+    [outsider.publicKey(), makeAccount(outsider.publicKey(), [outsider], 1)],
+  ]);
+  const loads = [];
+  const service = createMultisigProposalService({
+    store,
+    serverFor: () => {
+      const horizon = createHorizon(accounts);
+      return {
+        ...horizon,
+        loadAccount(id) {
+          loads.push(id);
+          return horizon.loadAccount(id);
+        },
+      };
+    },
+    resolveNetwork: resolveRequestNetwork,
+    pruneIntervalMs: 1_000_000,
+  });
+  try {
+    const proposal = await service.create({
+      subject: source.publicKey(),
+      network: "TESTNET",
+      xdr: transaction().toXDR(),
+      description: "private",
+    });
+    await service.create({
+      subject: source.publicKey(),
+      network: "TESTNET",
+      xdr: transaction().toXDR(),
+    });
+    const row = store.get(`${MULTISIG_PROPOSAL_PREFIX}${proposal.id}`);
+    row.state = "failed";
+    store.put(`${MULTISIG_PROPOSAL_PREFIX}${proposal.id}`, row);
+
+    await assert.rejects(
+      service.submit({ subject: outsider.publicKey(), network: "TESTNET", id: proposal.id }),
+      (error) => error.status === 403
+    );
+    const own = await service.submit({
+      subject: source.publicKey(),
+      network: "TESTNET",
+      id: proposal.id,
+    });
+    assert.equal(own.state, "failed");
+
+    loads.length = 0;
+    assert.deepEqual(
+      await service.list({ subject: outsider.publicKey(), network: "TESTNET" }),
+      []
+    );
+    // Two stored proposals share one source account: one lookup, no per-row reload.
+    assert.equal(loads.length, 1);
+    assert.equal(
+      (await service.list({ subject: source.publicKey(), network: "TESTNET" })).length,
+      2
+    );
   } finally {
     service.close();
     await store.close();

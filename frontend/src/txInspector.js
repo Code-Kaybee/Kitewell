@@ -1,4 +1,5 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
+import { deriveSigningRequirements } from "./signingRequirements";
 import { getAvailableNetworks } from "./network";
 
 /**
@@ -384,6 +385,8 @@ export function decodeTransactionEnvelope(xdr, passphrase) {
 
   const network = networkForPassphrase(passphrase);
 
+  const signingRequirements = safeSigningRequirements(transaction);
+
   if (transaction instanceof StellarSdk.FeeBumpTransaction) {
     return {
       isFeeBump: true,
@@ -391,6 +394,7 @@ export function decodeTransactionEnvelope(xdr, passphrase) {
       feeSource: transaction.feeSource,
       fee: String(transaction.fee),
       inner: describeTransaction(transaction.innerTransaction),
+      signingRequirements,
     };
   }
 
@@ -398,5 +402,15 @@ export function decodeTransactionEnvelope(xdr, passphrase) {
     isFeeBump: false,
     network,
     ...describeTransaction(transaction),
+    signingRequirements,
   };
+}
+
+/** Signing requirements, or null when an operation is not understood. */
+function safeSigningRequirements(transaction) {
+  try {
+    return deriveSigningRequirements(transaction);
+  } catch {
+    return null;
+  }
 }
