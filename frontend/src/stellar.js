@@ -2,6 +2,7 @@ import * as StellarSdk from "@stellar/stellar-sdk";
 import { Buffer } from "buffer";
 import { fetchAccountViaApi, fetchPaymentsViaApi } from "./api";
 import { getActiveNetworkId } from "./network";
+import { capabilities } from "./capabilities";
 import { normaliseTxHash } from "./txStatusWatch";
 import { mapTransactionFee, mapTransactionSources } from "./historyFee";
 import { rowsToCsv } from "./csvExport";
@@ -245,9 +246,12 @@ export async function getAccountMergeBlockers(publicKey) {
 
   let account;
   if (backendIsUsable()) {
+    const network = getActiveNetworkId();
     try {
-      account = await fetchAccountViaApi(publicKey, getActiveNetworkId());
-    } catch {
+      account = await fetchAccountViaApi(publicKey, network);
+      if (getActiveNetworkId() !== network) throw new Error("Network changed while reading the account.");
+    } catch (error) {
+      if (getActiveNetworkId() === network) capabilities.recordFailure(error);
       account = await getServer().loadAccount(publicKey);
     }
   } else {
@@ -816,10 +820,14 @@ export async function getSponsoredClaimableBalances(publicKey) {
 /** Prefer the Kitewell backend on Testnet; otherwise read Horizon directly. */
 export async function getAccountBalances(publicKey, options = {}) {
   if (backendIsUsable()) {
+    const network = getActiveNetworkId();
     try {
-      const data = await fetchAccountViaApi(publicKey, getActiveNetworkId());
+      const data = await fetchAccountViaApi(publicKey, network);
+      // A network switch while the request was in flight makes this answer stale.
+      if (getActiveNetworkId() !== network) throw new Error("Network changed while reading balances.");
       return data.balances;
-    } catch {
+    } catch (error) {
+      if (getActiveNetworkId() === network) capabilities.recordFailure(error);
       /* fall back to direct Horizon */
     }
   }
@@ -879,9 +887,13 @@ export async function getSponsoredTrustlines(publicKey, options = {}) {
 
 export async function getAccountDetails(publicKey, options = {}) {
   if (backendIsUsable()) {
+    const network = getActiveNetworkId();
     try {
-      return await fetchAccountViaApi(publicKey, getActiveNetworkId());
-    } catch {
+      const details = await fetchAccountViaApi(publicKey, network);
+      if (getActiveNetworkId() !== network) throw new Error("Network changed while reading account details.");
+      return details;
+    } catch (error) {
+      if (getActiveNetworkId() === network) capabilities.recordFailure(error);
       /* fall back to direct Horizon */
     }
   }
@@ -1753,13 +1765,16 @@ export async function getAccountAssetBalance(
 }
 
 export async function getTransactions(publicKey, limit = 15, cursor, options = {}) {
-  if (backendIsUsable()) {
+  if (backendIsUsable("payments")) {
+    const network = getActiveNetworkId();
     try {
-      const network = getActiveNetworkId();
-      return options.signal
+      const page = options.signal
         ? await fetchPaymentsViaApi(publicKey, limit, cursor, options)
         : await fetchPaymentsViaApi(publicKey, limit, cursor, network);
-    } catch {
+      if (getActiveNetworkId() !== network) throw new Error("Network changed while reading payments.");
+      return page;
+    } catch (error) {
+      if (getActiveNetworkId() === network) capabilities.recordFailure(error);
       /* fall back to direct Horizon */
     }
   }
@@ -2359,11 +2374,13 @@ export async function resolveFederationAddress(destination) {
 }
 
 export const resolvePaymentDestination = resolveFederationAddress;
-/** The Kitewell backend is configured for Testnet, so skip it elsewhere. */
-function backendIsUsable() {
-  // The backend serves payments and account details for every network we
-  // support, including TESTNET and FUTURENET.
-  return true;
+/**
+ * Whether the recorded backend capability state allows a backend read for
+ * `feature` on the active network (#831). Before the first probe this is
+ * optimistic; after a probe the recorded routes and network decide.
+ */
+function backendIsUsable(feature = "account") {
+  return capabilities.can(feature, { networkId: getActiveNetworkId() });
 }
 
 export function explorerAccountUrl(publicKey) {

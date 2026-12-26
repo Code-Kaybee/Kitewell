@@ -9,7 +9,9 @@
     "build": "vite build",
     "lint": "eslint .",
     "preview": "vite preview",
-    "test": "vitest run"
+    "test": "vitest run",
+    "bundle:report": "node scripts/bundle-report.mjs",
+    "build:report": "vite build && node scripts/bundle-report.mjs"
   },
   "dependencies": {
     "@albedo-link/intent": "^0.13.0",

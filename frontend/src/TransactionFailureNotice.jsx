@@ -1,3 +1,5 @@
+import { openNetworkHealth } from "./networkHealthPanelStore";
+
 function diagnosticText(value) {
   if (value == null) return "—";
   if (typeof value === "string") return value;
@@ -8,7 +10,29 @@ function diagnosticText(value) {
   }
 }
 
-export default function TransactionFailureNotice({ failure }) {
+function isStaleSequenceFailure(failure) {
+  if (/bad[_-]?seq/i.test(String(failure?.transactionCode ?? ""))) return true;
+  return (failure?.operations ?? []).some((operation) => /bad[_-]?seq/i.test(String(operation?.code ?? "")));
+}
+
+function NetworkHealthLink({ onOpen }) {
+  return (
+    <p className="transaction-failure__network-health">
+      <button
+        type="button"
+        className="btn btn--secondary btn--sm"
+        onClick={() => {
+          if (typeof onOpen === "function") onOpen();
+          else openNetworkHealth();
+        }}
+      >
+        Check network health
+      </button>
+    </p>
+  );
+}
+
+export default function TransactionFailureNotice({ failure, onOpenNetworkHealth }) {
   if (!failure) return null;
 
   if (failure.soroban) {
@@ -37,6 +61,7 @@ export default function TransactionFailureNotice({ failure }) {
             </ul>
           </details>
         )}
+        <NetworkHealthLink onOpen={onOpenNetworkHealth} />
       </section>
     );
   }
@@ -66,6 +91,7 @@ export default function TransactionFailureNotice({ failure }) {
             : ""}
         </p>
       )}
+      {isStaleSequenceFailure(failure) && <NetworkHealthLink onOpen={onOpenNetworkHealth} />}
     </section>
   );
 }

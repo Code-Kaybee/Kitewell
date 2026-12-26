@@ -505,6 +505,22 @@ describe("balance mapping", () => {
     ]);
   });
 
+  it("ignores a backend balance read that finishes after the network changes", async () => {
+    const network = await import("./network");
+    let calls = 0;
+    const spy = vi.spyOn(network, "getActiveNetworkId").mockImplementation(() => {
+      calls += 1;
+      return calls <= 2 ? "TESTNET" : "FUTURENET";
+    });
+    fetchAccountViaApi.mockResolvedValue({ balances: [{ key: "stale-backend" }] });
+    loadAccountMock.mockResolvedValue(horizonAccountFixture());
+    const balances = await getAccountBalances("GTEST");
+    expect(fetchAccountViaApi).toHaveBeenCalled();
+    expect(balances.some((row) => row.key === "stale-backend")).toBe(false);
+    expect(balances.some((row) => row.key === "native")).toBe(true);
+    spy.mockRestore();
+  });
+
   it("normalizes raw Horizon balances on the fallback path", async () => {
     fetchAccountViaApi.mockRejectedValue(new Error("backend down"));
     loadAccountMock.mockResolvedValue(horizonAccountFixture());

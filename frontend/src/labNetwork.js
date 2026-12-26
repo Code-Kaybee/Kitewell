@@ -1,4 +1,5 @@
 import { fetchHealth, fetchNetworkInfo } from "./api";
+import { capabilities } from "./capabilities";
 
 /** Identifies a selected network. A custom network may reuse a preset passphrase. */
 export const labNetworkKey = ({ id, passphrase }) => `${id}:${passphrase}`;
@@ -22,9 +23,14 @@ function browserNetwork({ id, horizonUrl, friendbotUrl, explorerBase, rpcUrl, pa
  * contracts deployed from this browser, so both fall back to the browser's own.
  */
 export async function loadLabNetwork(selected) {
+  // When the probe already knows the backend cannot serve this network, go
+  // straight to the browser's own data instead of waiting for a failed fetch.
+  const backendUsable = capabilities.can("network", { networkId: selected.id });
   const [health, network] = await Promise.allSettled([
-    fetchHealth(),
-    selected.id === "CUSTOM" ? browserNetwork(selected) : fetchNetworkInfo(selected.id),
+    backendUsable ? fetchHealth() : Promise.reject(new Error("Backend offline.")),
+    selected.id === "CUSTOM" || !backendUsable
+      ? browserNetwork(selected)
+      : fetchNetworkInfo(selected.id),
   ]);
   const failed = [health, network].find((result) => result.status === "rejected");
   // An answer for another network would lend its contract id to this one.

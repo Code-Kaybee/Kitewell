@@ -64,6 +64,7 @@ import {
 import { createKitewellClient, describeContractError } from "./kitewellClient";
 import { normalizePendingAction } from "./pendingActionRow";
 import { requestSponsoredFeeBump, fetchRegistryViaApi } from "./api";
+import { capabilities } from "./capabilities";
 import {
   buildClassicFeeBump,
   buildClassicTransaction,
@@ -1066,10 +1067,14 @@ export async function readKitewellState(contractId, viewerAddress) {
   if (!StellarSdk.StrKey.isValidContract(contractId)) {
     throw new Error("Contract ID must be a valid Soroban contract strkey (C…).");
   }
-  try {
-    return await fetchRegistryViaApi(contractId, viewerAddress, getActiveNetwork().id);
-  } catch {
-    // The backend may be offline or configured for a different contract.
+  const networkId = getActiveNetwork().id;
+  if (capabilities.can("registry", { networkId })) {
+    try {
+      return await fetchRegistryViaApi(contractId, viewerAddress, networkId);
+    } catch (error) {
+      capabilities.recordFailure(error);
+      // The backend may be offline or configured for a different contract.
+    }
   }
   try {
     return { ...(await kitewellClient(contractId).readState(viewerAddress)), archived: false };

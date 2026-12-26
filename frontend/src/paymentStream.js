@@ -3,6 +3,7 @@ import { getActiveNetworkId, getNetworkById } from "./network";
 import { mapTransactionFee, mapTransactionSources } from "./historyFee";
 import { paymentMemoFields } from "./paymentMemo";
 import { requireApiBase } from "./config";
+import { capabilities } from "./capabilities";
 import { createStreamManager } from "./streamManager";
 
 /**
@@ -77,11 +78,11 @@ export function gatewayPaymentsStreamUrl(publicKey, networkId, { cursor } = {}) 
   return url.toString();
 }
 
-async function backendReachable() {
-  try {
-    const response = await fetch(`${requireApiBase()}/health`, { signal: AbortSignal.timeout(1500) });
-    return response.ok;
-  } catch { return false; }
+function backendReachable() {
+  // The capability probe already knows whether the backend and stream route
+  // are usable; asking /health again here would make a second, divergent
+  // decision for the same request.
+  return Promise.resolve(capabilities.can("stream", { networkId: getActiveNetworkId() }));
 }
 
 /**

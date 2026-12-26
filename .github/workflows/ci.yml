@@ -73,6 +73,40 @@ jobs:
       - name: Run frontend DOM tests
         run: npm test -w frontend -- .test.jsx
 
+  frontend-bundle-budget:
+    name: Frontend bundle budget
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build frontend
+        run: npm run build -w frontend
+
+      # Measures the actual dist/ output and exits non-zero when the entry or
+      # total budget in frontend/bundle-budget.json is exceeded.
+      - name: Check bundle budgets
+        run: npm run bundle:report -w frontend
+
+      - name: Upload bundle report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: frontend-bundle-report
+          path: |
+            frontend/dist/bundle-report.json
+            frontend/dist/bundle-report.txt
+          if-no-files-found: warn
+
   backend-tests:
     name: Backend tests
     runs-on: ubuntu-latest

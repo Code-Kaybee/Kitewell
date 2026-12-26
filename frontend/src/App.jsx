@@ -1,5 +1,10 @@
-import { useState, useCallback, useEffect, useRef, useMemo } from "react";
+import { useState, useCallback, useEffect, useRef, useMemo, lazy, Suspense } from "react";
 import { persistentStore } from "./persistentStore.js";
+import { PanelBoundary, PanelSkeleton } from "./ErrorBoundary.jsx";
+import CapabilityStatusChip from "./CapabilityStatusChip.jsx";
+import NetworkHealthPanel from "./NetworkHealthPanel.jsx";
+import { capabilities } from "./capabilities.js";
+import { globalErrorCollector } from "./diagnostics.js";
 import { rememberBalances, findSnapshot } from "./accountSnapshot.js";
 import { actionBlockReason, connectivity, useConnectivity } from "./connectivity.js";
 import { useUpdateReady } from "./offlineShell.js";
@@ -27,7 +32,6 @@ import { BatchPayoutPanel } from "./BatchPayoutPanel.jsx";
 import MemoRequiredNotice from "./MemoRequiredNotice.jsx";
 import { useMemoRequiredCheck } from "./useMemoRequiredCheck.js";
 import { checkRpcNetworkAgreement } from "./rpcNetworkCheck";
-import ComposePanel from "./ComposePanel";
 import ContactsPanel from "./ContactsPanel.jsx";
 import AddressDisplay from "./AddressDisplay.jsx";
 import LookalikeConfirmation from "./LookalikeConfirmation.jsx";
@@ -246,7 +250,7 @@ import {
   previewAccountSponsorshipReclaim,
   reclaimAccountSponsorshipsWithFreighter,
 } from "./sponsorshipRevoke";
-import { decodeEnvelope, formatArgumentValue } from "./envelopeDecoder";
+import { formatArgumentValue } from "./argumentFormat";
 import {
   formatSimulationFee,
   hasMaterialFeeChange,
@@ -275,7 +279,6 @@ import {
   pathPaymentBoundFromQuote,
 } from "./pathPaymentQuote";
 import { decodeTransactionEnvelope } from "./txInspector";
-import TransactionHashLookup from "./TransactionHashLookup";
 import SigningPassphraseConfirmation from "./SigningPassphraseConfirmation";
 import WalletPicker from "./WalletPicker";
 import LedgerAccountPicker from "./LedgerAccountPicker";
@@ -291,10 +294,8 @@ import PasskeyPanel from "./PasskeyPanel";
 import { PASSKEY_ACCOUNT_WASM_HASH } from "./passkeyAccount";
 import { signTransactionWithWallet } from "./walletAdapter";
 import { getRpcServerFor } from "./networkContext";
-import MultisigCosignPanel from "./MultisigCosignPanel";
 import SigningRequirementsList from "./SigningRequirementsList";
 import { watchWallet } from "./walletAdapter";
-import LabAdminPanel from "./LabAdminPanel";
 import { completeWebAuthChallenge } from "./sep10WebAuth";
 import { loadIssuerCurrencyList } from "./issuerToml";
 import {
@@ -313,11 +314,6 @@ import {
   getSequenceSnapshot,
   syncSequenceSession,
 } from "./sequenceCoordinator";
-import LabContractState from "./LabContractState";
-import AccountPortfolio from "./AccountPortfolio";
-import ContractInspector from "./ContractInspector";
-import CommitRevealPanel from "./CommitRevealPanel";
-import AccountOperationExport from "./AccountOperationExport";
 import TabBar from "./TabBar";
 import AccessibleDialog from "./AccessibleDialog";
 import Announcer from "./Announcer.jsx";
@@ -368,6 +364,17 @@ const TABS = [
   "Liquidity",
 ];
 const HOLDERS_PER_PAGE = 100;
+
+// Heavy panels are loaded on first use so the Lab entry chunk stays small (#833).
+const ComposePanel = lazy(() => import("./ComposePanel"));
+const TransactionHashLookup = lazy(() => import("./TransactionHashLookup"));
+const MultisigCosignPanel = lazy(() => import("./MultisigCosignPanel"));
+const LabAdminPanel = lazy(() => import("./LabAdminPanel"));
+const LabContractState = lazy(() => import("./LabContractState"));
+const AccountPortfolio = lazy(() => import("./AccountPortfolio"));
+const ContractInspector = lazy(() => import("./ContractInspector"));
+const CommitRevealPanel = lazy(() => import("./CommitRevealPanel"));
+const AccountOperationExport = lazy(() => import("./AccountOperationExport"));
 function readHideZeroAssetsPreference() {
   return readNetworkSetting("hideZeroAssets") ?? false;
 }
@@ -507,6 +514,7 @@ export default function App() {
   const [walletNotice, setWalletNotice] = useState(null);
   const [networkId, setNetworkId] = useState(getActiveNetworkId());
   const [qrCodeDataUrl, setQrCodeDataUrl] = useState(null);
+  const [qrCodePending, setQrCodePending] = useState(false);
   const [customNetworkForm, setCustomNetworkForm] = useState({
     name: "",
     horizonUrl: "",
@@ -718,6 +726,7 @@ export default function App() {
   const [envelopeXdr, setEnvelopeXdr] = useState("");
   const [decodedEnvelope, setDecodedEnvelope] = useState(null);
   const [decodeError, setDecodeError] = useState(null);
+  const [decodePending, setDecodePending] = useState(false);
   // A flow the connected key could not fully authorise, offered to co-signing.
   const [cosignOffer, setCosignOffer] = useState(null);
   const [cosignSeed, setCosignSeed] = useState(null);
@@ -1879,7 +1888,15 @@ export default function App() {
     clearAccountState();
     setPublicKey(address);
     // Generate a scannable QR code for the connected public address.
-    setQrCodeDataUrl(await generateAddressQrCode(address));
+    setQrCodePending(true);
+    try {
+      setQrCodeDataUrl(await generateAddressQrCode(address));
+    } catch (error) {
+      globalErrorCollector.record("qr", error);
+      setQrCodeDataUrl(null);
+    } finally {
+      setQrCodePending(false);
+    }
     try {
       const next = await getAccountBalances(address);
       setBalances(next);
@@ -1980,6 +1997,7 @@ export default function App() {
       setLatestLedgerSeq(null);
       submitGuardRef.current.reset();
       setNetworkId(id);
+      void capabilities.refresh({ networkId: id }).catch(() => {});
       setLabInfo(null);
       setLabState(null);
       setBalances([]);
@@ -5829,15 +5847,20 @@ export default function App() {
     }
   };
 
-  const handleDecodeEnvelope = (event) => {
+  const handleDecodeEnvelope = async (event) => {
     event.preventDefault();
     setDecodeError(null);
     setDecodedEnvelope(null);
+    setDecodePending(true);
     try {
+      const { decodeEnvelope } = await import("./envelopeDecoder");
       setDecodedEnvelope(decodeEnvelope(envelopeXdr, activeNetwork.passphrase));
     } catch (error) {
+      globalErrorCollector.record("decode", error);
       setDecodedEnvelope(null);
       setDecodeError(error.message || "Could not decode the envelope.");
+    } finally {
+      setDecodePending(false);
     }
   };
 
@@ -6343,6 +6366,12 @@ export default function App() {
         </div>
         <LatestLedgerHeader networkId={networkId} clock={ledgerClock} />
         <ConnectivityBadge phase={connection.phase} />
+        <CapabilityStatusChip
+          networkId={networkId}
+          activePassphrase={activeNetwork.passphrase}
+          walletPassphrase={walletState?.networkPassphrase}
+        />
+        <NetworkHealthPanel network={activeNetwork} />
         <div className="network">
           <span className="eyebrow">Network</span>
           <select
@@ -6483,6 +6512,11 @@ export default function App() {
                   Explorer ↗
                 </a>
               </div>
+              {qrCodePending && (
+                <div className="qr-code-panel qr-code-panel--loading">
+                  <PanelSkeleton label="QR code" />
+                </div>
+              )}
               {qrCodeDataUrl && (
                 <div className="qr-code-panel">
                   <img
@@ -6651,6 +6685,9 @@ export default function App() {
           aria-labelledby={`tab-${tabSlug(activeTab)}`}
           tabIndex={0}
         >
+          {/* A panel failure stays inside this boundary; the header and tabs keep working. */}
+          <PanelBoundary name={activeTab} networkId={networkId}>
+            <Suspense fallback={<PanelSkeleton label={`${activeTab} panel`} />}>
           {/* A disabled fieldset disables every control inside it, so nothing offline can build, sign or submit. */}
           <fieldset className="panel__fence" disabled={Boolean(actionBlockReason(connection.phase, activeTab))}>
           {lookalikePrompt && (
@@ -8632,13 +8669,15 @@ export default function App() {
           )}
 
           {activeTab === "Compose" && (
-            <ComposePanel
-              key={`${networkId}:${publicKey ?? ""}`}
-              publicKey={publicKey}
-              networkId={networkId}
-              network={activeNetwork}
-              contacts={contacts}
-            />
+            <PanelBoundary name="Compose" networkId={networkId}>
+              <ComposePanel
+                key={`${networkId}:${publicKey ?? ""}`}
+                publicKey={publicKey}
+                networkId={networkId}
+                network={activeNetwork}
+                contacts={contacts}
+              />
+            </PanelBoundary>
           )}
 
           {activeTab === "Contacts" && (
@@ -9690,7 +9729,9 @@ export default function App() {
                   operation will appear here.
                 </p>
               )}
-              <TransactionHashLookup key={networkId} />
+              <PanelBoundary name="Transaction hash lookup" networkId={networkId}>
+                <TransactionHashLookup key={networkId} />
+              </PanelBoundary>
             </div>
           )}
 
@@ -10376,7 +10417,9 @@ export default function App() {
                     </div>
                   )}
                   {labState ? (
-                    <LabContractState labState={labState} publicKey={publicKey} />
+                    <PanelBoundary name="Lab contract state" networkId={networkId}>
+                      <LabContractState labState={labState} publicKey={publicKey} />
+                    </PanelBoundary>
                   ) : (
                     <p className="muted">
                       {activeContractId
@@ -10394,25 +10437,27 @@ export default function App() {
                       </p>
                     </div>
                   )}
-                  <LabAdminPanel
-                    adminState={adminState}
-                    publicKey={publicKey}
-                    paused={registrationPaused}
-                    proposeAdminForm={proposeAdminForm}
-                    setProposeAdminForm={setProposeAdminForm}
-                    onProposeAdmin={handleProposeAdmin}
-                    onAcceptAdmin={handleAcceptAdmin}
-                    onSetPaused={handleSetPaused}
-                    onGrantRole={handleGrantRole}
-                    onRevokeRole={handleRevokeRole}
-                    onModerateRemove={handleModerateRemove}
-                    onLiftBlock={handleLiftBlock}
-                    onLookupBuilder={handleLookupBuilder}
-                    onExecuteAction={handleExecuteAction}
-                    onCancelAction={handleCancelAction}
-                    loading={loading}
-                    Spinner={Spinner}
-                  />
+                  <PanelBoundary name="Lab admin" networkId={networkId}>
+                    <LabAdminPanel
+                      adminState={adminState}
+                      publicKey={publicKey}
+                      paused={registrationPaused}
+                      proposeAdminForm={proposeAdminForm}
+                      setProposeAdminForm={setProposeAdminForm}
+                      onProposeAdmin={handleProposeAdmin}
+                      onAcceptAdmin={handleAcceptAdmin}
+                      onSetPaused={handleSetPaused}
+                      onGrantRole={handleGrantRole}
+                      onRevokeRole={handleRevokeRole}
+                      onModerateRemove={handleModerateRemove}
+                      onLiftBlock={handleLiftBlock}
+                      onLookupBuilder={handleLookupBuilder}
+                      onExecuteAction={handleExecuteAction}
+                      onCancelAction={handleCancelAction}
+                      loading={loading}
+                      Spinner={Spinner}
+                    />
+                  </PanelBoundary>
                   {labStateError && (
                     <div className="info-box info-box--warning">
                       <span className="eyebrow">Contract state</span>
@@ -11720,7 +11765,9 @@ export default function App() {
                   </div>
                 )}
               </div>
-              <MultisigCosignPanel walletName={walletName} publicKey={publicKey} onToast={showToast} seedXdr={cosignSeed} />
+              <PanelBoundary name="Multisig cosign" networkId={networkId}>
+                <MultisigCosignPanel walletName={walletName} publicKey={publicKey} onToast={showToast} seedXdr={cosignSeed} />
+              </PanelBoundary>
               {!labInfo && !labError && (
                 <p className="muted">Open this tab to probe the backend.</p>
               )}
@@ -11746,37 +11793,45 @@ export default function App() {
           )}
 
           {activeTab === "Contract data" && (
-            <ContractInspector
-              key={`${activeContractId}-${networkId}-${getActiveNetwork().rpcUrl}`}
-              initialContractId={activeContractId || ""}
-              publicKey={publicKey}
-              networkContext={captureNetworkContext(getActiveNetwork())}
-            />
+            <PanelBoundary name="Contract inspector" networkId={networkId}>
+              <ContractInspector
+                key={`${activeContractId}-${networkId}-${getActiveNetwork().rpcUrl}`}
+                initialContractId={activeContractId || ""}
+                publicKey={publicKey}
+                networkContext={captureNetworkContext(getActiveNetwork())}
+              />
+            </PanelBoundary>
           )}
 
           {activeTab === "Commit-reveal" && (
-            <CommitRevealPanel
-              key={`${activeContractId}-${networkId}-${getActiveNetwork().rpcUrl}`}
-              initialContractId={activeContractId || ""}
-              publicKey={publicKey}
-              networkContext={captureNetworkContext(getActiveNetwork())}
-            />
+            <PanelBoundary name="Commit-reveal" networkId={networkId}>
+              <CommitRevealPanel
+                key={`${activeContractId}-${networkId}-${getActiveNetwork().rpcUrl}`}
+                initialContractId={activeContractId || ""}
+                publicKey={publicKey}
+                networkContext={captureNetworkContext(getActiveNetwork())}
+              />
+            </PanelBoundary>
           )}
 
           {activeTab === "Portfolio" && (
-            <AccountPortfolio
-              key={`${networkId}-${getActiveNetwork().horizonUrl}`}
-              networkId={networkId}
-              network={getActiveNetwork()}
-            />
+            <PanelBoundary name="Account portfolio" networkId={networkId}>
+              <AccountPortfolio
+                key={`${networkId}-${getActiveNetwork().horizonUrl}`}
+                networkId={networkId}
+                network={getActiveNetwork()}
+              />
+            </PanelBoundary>
           )}
 
           {activeTab === "Full export" && (
-            <AccountOperationExport
-              key={`${publicKey}-${networkId}-${getActiveNetwork().horizonUrl}`}
-              publicKey={publicKey}
-              horizonUrl={getActiveNetwork().horizonUrl}
-            />
+            <PanelBoundary name="Account operation export" networkId={networkId}>
+              <AccountOperationExport
+                key={`${publicKey}-${networkId}-${getActiveNetwork().horizonUrl}`}
+                publicKey={publicKey}
+                horizonUrl={getActiveNetwork().horizonUrl}
+              />
+            </PanelBoundary>
           )}
 
           {activeTab === "History" && (
@@ -12723,6 +12778,7 @@ export default function App() {
                 </button>
               </form>
 
+              {decodePending && <PanelSkeleton label="envelope decoder" />}
               {decodeError && (
                 <div className="info-box info-box--warning">
                   <span className="eyebrow">Decode failed</span>
@@ -13096,6 +13152,8 @@ export default function App() {
             </div>
           )}
           </fieldset>
+            </Suspense>
+          </PanelBoundary>
         </section>
       </main>
 

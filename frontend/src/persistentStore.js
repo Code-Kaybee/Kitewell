@@ -235,6 +235,7 @@ export function createPersistentStore({ indexedDB, legacy, channel, now = Date.n
   let opening;
   let writeQueue = Promise.resolve();
   let message = "";
+  let fallback = false;
   const changed = () => listeners.forEach(listener => listener());
   const warn = (reason) => {
     if (!message) { message = reason; changed(); }
@@ -312,6 +313,7 @@ export function createPersistentStore({ indexedDB, legacy, channel, now = Date.n
       }
       changed();
     } catch {
+      fallback = true;
       opened?.close();
       for (const collection of Object.keys(legacyKeys)) {
         const value = legacyValue(collection);
@@ -461,6 +463,8 @@ export function createPersistentStore({ indexedDB, legacy, channel, now = Date.n
     read: async (...args) => { await open(); return snapshot(...args); },
     exportFile: () => JSON.stringify({ format: "kitewell-browser", version: VERSION, rows: [...cache.values()] }, null, 2),
     message: () => message,
+    /** True when IndexedDB failed and this tab uses the in-memory fallback. */
+    isFallback: () => fallback,
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     close() { db?.close(); channel?.close(); },
   };

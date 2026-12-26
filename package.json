@@ -18,7 +18,9 @@
     "lint": "npm run lint -w frontend",
     "test": "npm run test -w frontend",
     "build:contracts": "stellar contract build --manifest-path contracts/Cargo.toml --locked",
-    "test:contracts": "cargo test --manifest-path contracts/Cargo.toml --workspace --locked"
+    "test:contracts": "cargo test --manifest-path contracts/Cargo.toml --workspace --locked",
+    "bundle:report": "npm run bundle:report -w frontend",
+    "build:report": "npm run build:report -w frontend"
   },
   "engines": {
     "node": ">=22.13"
