@@ -1,0 +1,13 @@
+[package]
+name = "passkey-account"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Test-only account contract that accepts a WebAuthn (secp256r1) signature"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = "28.0.0-rc.2"

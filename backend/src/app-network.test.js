@@ -186,7 +186,8 @@ test("an unsupported network is a 400 and never reaches Horizon", async (t) => {
   const payments = await get(`/api/payments/${VALID_ADDRESS}?network=`);
 
   assert.equal(account.status, 400);
-  assert.match(account.body.error, /Unsupported network "MAINNET"/);
+  assert.equal(account.body.error.code, "unsupported_network");
+  assert.match(account.body.error.message, /Unsupported network "MAINNET"/);
   assert.equal(payments.status, 200); // blank means Testnet, not an error
   assert.deepEqual(testnet.calls.loadAccount, []);
   assert.equal(testnet.calls.paymentsFor, VALID_ADDRESS);

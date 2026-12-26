@@ -45,10 +45,23 @@ vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
 
 const StellarSdk = await import("@stellar/stellar-sdk");
 const {
+  applyFeeMargins,
+  applyMargin,
+  assertFeeCeiling,
+  buildMarginedSimulation,
+  DEFAULT_NETWORK_LIMITS,
+  exceedsFeeCeiling,
   formatSimulationFee,
+  hasMaterialFeeChange,
+  isInsufficientResourceError,
+  isReadOnlyCall,
   isSimulationReady,
+  isSimulationStale,
   parseSimulationAuthorizationAddresses,
+  parseSimulationDetails,
   parseSimulationFees,
+  parseSimulationResources,
+  parseTransactionResultFee,
 } = await import(
   "./simulationFees"
 );
@@ -164,6 +177,167 @@ describe("parseSimulationFees", () => {
     expect(isSimulationReady({ error: null }, "old-inputs", formKey)).toBe(
       false
     );
+  });
+});
+
+describe("simulation resource and margin helpers", () => {
+  it("reads instructions, read/write bytes, footprint entries and refundable fee", () => {
+    const simulation = {
+      transactionData: new StellarSdk.SorobanDataBuilder()
+        .setResources(1200, 340, 56)
+        .setReadWrite([StellarSdk.xdr.LedgerKey.contractData(
+          new StellarSdk.xdr.LedgerKeyContractData({
+            contract: new StellarSdk.Address(CONTRACT_ID).toScAddress(),
+            key: StellarSdk.xdr.ScVal.scvLedgerKeyContractInstance(),
+            durability: StellarSdk.xdr.ContractDataDurability.persistent(),
+          })
+        )])
+        .build(),
+      minResourceFee: "4321",
+      refundableFee: "120",
+      latestLedger: 77,
+      result: { auth: [], retval: StellarSdk.xdr.ScVal.scvVoid() },
+    };
+
+    const resources = parseSimulationResources(simulation);
+    expect(resources).toMatchObject({
+      instructions: 1200,
+      readBytes: 340,
+      writeBytes: 56,
+      footprintEntries: 1,
+      writeEntries: 1,
+      refundableFee: "120",
+    });
+
+    const details = parseSimulationDetails(simulation, "100");
+    expect(details).toMatchObject({
+      inclusionFee: "100",
+      resourceFee: "4321",
+      totalFee: "4421",
+      instructions: 1200,
+      refundableFee: "120",
+      readOnly: false,
+    });
+  });
+
+  it("surfaces a restore preamble and skips fee display for read-only calls", () => {
+    const restore = parseSimulationDetails(
+      {
+        minResourceFee: "500",
+        restorePreamble: { minResourceFee: "500" },
+        result: { auth: [] },
+      },
+      "100"
+    );
+    expect(restore.restorePreamble).toEqual({ minResourceFee: "500" });
+    expect(restore.readOnly).toBe(false);
+
+    const readOnly = parseSimulationDetails(
+      {
+        minResourceFee: "0",
+        result: { auth: [] },
+        readOnly: true,
+      },
+      "100"
+    );
+    expect(readOnly.readOnly).toBe(true);
+    expect(isReadOnlyCall({ result: { auth: [] }, writeBytes: 0 })).toBe(true);
+    expect(isReadOnlyCall({ writeBytes: 12 })).toBe(false);
+  });
+
+  it("applies margins and caps them at network limits", () => {
+    expect(applyMargin("1000", 10)).toEqual({ value: 1100, capped: false });
+    expect(applyMargin("1000", 10, 1050)).toEqual({ value: 1050, capped: true });
+
+    const margined = applyFeeMargins(
+      {
+        minResourceFee: "1000",
+        instructions: 900,
+        readBytes: 300,
+        writeBytes: 200,
+        footprintEntries: 5,
+      },
+      {
+        inclusionFee: "100",
+        instructionMarginPercent: 10,
+        resourceMarginPercent: 20,
+        networkLimits: { maxInstructions: 950, maxResourceFee: "1150" },
+      }
+    );
+
+    expect(margined.instructions).toBe(950); // 990 capped at limit
+    expect(margined.resourceFee).toBe("1150"); // 1200 capped at limit
+    expect(margined.totalFee).toBe("1250");
+    expect(margined.capped).toBe(true);
+    expect(margined.resourceFeeCapped).toBe(true);
+    expect(margined.limits.maxInstructions).toBe(950);
+  });
+
+  it("builds a margined simulation for assembly", () => {
+    const simulation = {
+      transactionData: new StellarSdk.SorobanDataBuilder()
+        .setResources(100, 20, 10)
+        .setResourceFee("500")
+        .build(),
+      minResourceFee: "500",
+      result: { auth: [], retval: StellarSdk.xdr.ScVal.scvVoid() },
+    };
+    const margined = applyFeeMargins(simulation, {
+      inclusionFee: "100",
+      instructionMarginPercent: 10,
+      resourceMarginPercent: 10,
+    });
+    const built = buildMarginedSimulation(simulation, margined);
+    const data = built.transactionData.build();
+    expect(data.resources().instructions()).toBe(110);
+    expect(data.resources().diskReadBytes()).toBe(20);
+    expect(data.resources().writeBytes()).toBe(10);
+    expect(data.resourceFee().toString()).toBe("550");
+    expect(built.minResourceFee).toBe("550");
+  });
+
+  it("detects stale simulation ledgers and material fee changes", () => {
+    expect(isSimulationStale({ latestLedger: 100 }, 106, 5)).toBe(true);
+    expect(isSimulationStale({ latestLedger: 100 }, 105, 5)).toBe(false);
+    expect(isSimulationStale({ latestLedger: 100 }, null, 5)).toBe(false);
+
+    expect(
+      hasMaterialFeeChange({ totalFee: "1000" }, { totalFee: "1200" })
+    ).toBe(true);
+    expect(
+      hasMaterialFeeChange({ totalFee: "1000" }, { totalFee: "1050" })
+    ).toBe(false);
+    expect(
+      hasMaterialFeeChange("1000", "1000")
+    ).toBe(false);
+  });
+
+  it("enforces the total fee ceiling before signing", () => {
+    expect(exceedsFeeCeiling("1200", "1000")).toBe(true);
+    expect(exceedsFeeCeiling("900", "1000")).toBe(false);
+    expect(exceedsFeeCeiling("900", null)).toBe(false);
+    expect(() => assertFeeCeiling("1200", "1000")).toThrow(/ceiling/);
+    expect(() => assertFeeCeiling("900", "1000")).not.toThrow();
+  });
+
+  it("recognizes resource failures and reads charged fee plus refund", () => {
+    expect(isInsufficientResourceError("HostError: Error(Budget, Exceeded)")).toBe(true);
+    expect(isInsufficientResourceError("insufficient resources for invocation")).toBe(true);
+    expect(
+      isInsufficientResourceError("HostError: Error(Contract, #4)")
+    ).toBe(false);
+
+    expect(
+      parseTransactionResultFee({ feeCharged: "1200", refund: "80" })
+    ).toEqual({ chargedFee: "1200", refund: "80" });
+    expect(
+      parseTransactionResultFee({ maxResourceFee: "600", resourceFee: "500" })
+    ).toEqual({ chargedFee: null, refund: "100" });
+    expect(parseTransactionResultFee(null)).toEqual({
+      chargedFee: null,
+      refund: null,
+    });
+    expect(DEFAULT_NETWORK_LIMITS.maxInstructions).toBeGreaterThan(0);
   });
 });
 

@@ -263,3 +263,86 @@ test("resolveAuthConfig validates secrets at startup", async () => {
     /Invalid AUTH_TOKEN_SECRET/,
   );
 });
+
+test("SEP-10 ignores signers whose weight is zero", async (t) => {
+  const client = StellarSdk.Keypair.random();
+  const removed = StellarSdk.Keypair.random();
+  const horizon = {
+    async loadAccount() {
+      return {
+        id: client.publicKey(),
+        signers: [
+          { key: client.publicKey(), weight: 1, type: "ed25519_public_key" },
+          { key: removed.publicKey(), weight: 0, type: "ed25519_public_key" },
+        ],
+        thresholds: { low_threshold: 0, med_threshold: 1, high_threshold: 1 },
+      };
+    },
+  };
+  const { call } = await boot(t, { horizon });
+
+  const challenge = await call("GET", `/api/auth?account=${client.publicKey()}`);
+  const signed = signChallenge(challenge.body.challenge, [removed]);
+  const refused = await call("POST", "/api/auth", {
+    body: { transaction: signed, network: "TESTNET" },
+  });
+  assert.equal(refused.status, 401);
+  assert.equal(refused.body.error.code, "AUTH_THRESHOLD_NOT_MET");
+});
+
+test("SEP-10 never authenticates with the server signing key", async (t) => {
+  const server = StellarSdk.Keypair.fromSecret(SERVER_SEED);
+  const client = StellarSdk.Keypair.random();
+  const horizon = {
+    async loadAccount() {
+      return {
+        id: client.publicKey(),
+        signers: [
+          { key: client.publicKey(), weight: 1, type: "ed25519_public_key" },
+          { key: server.publicKey(), weight: 1, type: "ed25519_public_key" },
+        ],
+        thresholds: { low_threshold: 0, med_threshold: 1, high_threshold: 1 },
+      };
+    },
+  };
+  const { call } = await boot(t, { horizon });
+
+  const own = await call("GET", `/api/auth?account=${server.publicKey()}`);
+  assert.equal(own.status, 400);
+  assert.equal(own.body.error.code, "INVALID_ACCOUNT");
+
+  // The challenge already carries the server signature; with the server key
+  // listed as a signer it must still not satisfy the client threshold.
+  const challenge = await call("GET", `/api/auth?account=${client.publicKey()}`);
+  const unsigned = await call("POST", "/api/auth", {
+    body: { transaction: challenge.body.challenge, network: "TESTNET" },
+  });
+  assert.equal(unsigned.status, 401);
+  assert.equal(unsigned.body.error.code, "AUTH_THRESHOLD_NOT_MET");
+});
+
+test("audit routes refuse an operator token issued for another network", async (t) => {
+  const operator = StellarSdk.Keypair.random();
+  const horizon = { async loadAccount() { throw Object.assign(new Error("not found"), { response: { status: 404 } }); } };
+  const { call } = await boot(t, {
+    horizon,
+    env: authEnv({ AUDIT_OPERATORS: operator.publicKey() }),
+  });
+
+  const challenge = await call("GET", `/api/auth?account=${operator.publicKey()}&network=FUTURENET`);
+  assert.equal(challenge.status, 200, JSON.stringify(challenge.body));
+  const tx = StellarSdk.TransactionBuilder.fromXDR(
+    challenge.body.challenge,
+    StellarSdk.Networks.FUTURENET,
+  );
+  tx.sign(operator);
+  const issued = await call("POST", "/api/auth", {
+    body: { transaction: tx.toXDR(), network: "FUTURENET" },
+  });
+  assert.equal(issued.status, 200, JSON.stringify(issued.body));
+  assert.equal(issued.body.network, "FUTURENET");
+
+  const refused = await call("GET", "/api/audit", { token: issued.body.token });
+  assert.equal(refused.status, 403);
+  assert.equal((await call("GET", "/api/audit/export", { token: issued.body.token })).status, 403);
+});

@@ -1,17 +1,22 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
 
+/** An address the registry can hold: an account (G…) or a contract (C…). */
+export function isBuilderAddress(address) {
+  return StellarSdk.StrKey.isValidEd25519PublicKey(address) || StellarSdk.StrKey.isValidContract(address);
+}
+
 /**
- * Normalize and validate a Stellar account address before it is used as a
+ * Normalize and validate a builder address before it is used as a
  * `get_builder` argument, so an RPC round trip is never spent on an address
  * that cannot be registered.
  *
  * @param {string} address
- * @returns {string} the trimmed G… address
+ * @returns {string} the trimmed G… or C… address
  */
 export function normalizeBuilderAddress(address) {
   const text = String(address ?? "").trim();
-  if (!StellarSdk.StrKey.isValidEd25519PublicKey(text)) {
-    throw new Error("Address must be a valid Stellar public key (G…).");
+  if (!isBuilderAddress(text)) {
+    throw new Error("Address must be a valid Stellar public key (G…) or contract address (C…).");
   }
   return text;
 }

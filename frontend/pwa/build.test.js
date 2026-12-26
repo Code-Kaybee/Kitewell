@@ -33,7 +33,8 @@ describe("built offline shell", () => {
 
   it("writes a worker with a release id and no leftover placeholders", () => {
     expect(worker).toMatch(/const RELEASE = "[0-9a-f]{12}";/);
-    expect(worker).not.toContain("__");
+    // Asset hashes may contain "__", so look for the placeholders themselves.
+    expect(worker).not.toMatch(/__(RELEASE|PRECACHE)__/);
   });
 
   it("precaches the page, every script and style, and the fonts, but not itself", () => {

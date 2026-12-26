@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { shortenAddress } from "./addressShorten";
+import AddressDisplay from "./AddressDisplay.jsx";
 import { copyToClipboardResult } from "./copyToClipboardResult";
 
 /** One labelled address with a button that copies the full address. */
@@ -15,7 +15,7 @@ function SourceAddress({ label, address }) {
 
   return (
     <span className="tx-item__source">
-      {label} <code title={address}>{shortenAddress(address)}</code>{" "}
+      {label} <AddressDisplay address={address} toggleable={false} />{" "}
       <button
         className="tx-item__copy"
         type="button"

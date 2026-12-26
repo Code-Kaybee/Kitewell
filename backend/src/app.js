@@ -4,7 +4,7 @@ import * as StellarSdk from "@stellar/stellar-sdk";
 import { mapBalances } from "./mapBalances.js";
 import { parseTrustProxy } from "./clientKey.js";
 import { createMemoryStore, createRateLimiter, rateLimitOptionsFromEnv } from "./rateLimit.js";
-import { resolveNetwork, resolveRequestNetwork } from "./networkConfig.js";
+import { resolveRequestNetwork } from "./networkConfig.js";
 import { randomUUID } from "node:crypto";
 import { createSponsorService } from "./sponsorService.js";
 import { innerHashForAudit, SponsorRefusal } from "./sponsorPolicy.js";
@@ -14,6 +14,9 @@ import { securityHeaders } from "./securityHeaders.js";
 import { resolveContractIds } from "./contractIds.js";
 import { createSorobanRpcClient, readContractInstance } from "./sorobanRpc.js";
 import { listRegistryEvents } from "./indexer.js";
+import { createMultisigProposalService } from "./multisigProposals.js";
+import { loadConfigOrThrow, configToEnv } from "./config.js";
+import { validateRouteRequest } from "./routeValidation.js";
 import { createCacheTtlMap } from "./cacheTtlMap.js";
 import { createRequestIdMiddleware } from "./requestIdMiddleware.js";
 import { formatErrorResponse } from "./errorResponseShape.js";
@@ -41,20 +44,7 @@ import {
   parseTimeValue,
 } from "./balanceHistory.js";
 
-const BUILDER_PAGE_MAX = 50;
 const ACCOUNT_BATCH_MAX = 20;
-
-function pageNumber(value, fallback, label, min) {
-  if (value === undefined) return fallback;
-  if (typeof value !== "string" || !/^(0|[1-9]\d*)$/.test(value)) {
-    throw new Error(`Invalid ${label}`);
-  }
-  const number = Number(value);
-  if (!Number.isSafeInteger(number) || number < min || number > 0xffffffff) {
-    throw new Error(`Invalid ${label}`);
-  }
-  return number;
-}
 
 function readValue(result) {
   return result?.value ?? null;
@@ -74,7 +64,9 @@ function readValue(result) {
  * @param {object} [options.rpc] Soroban RPC client for every network, or a
  *   `{ TESTNET, FUTURENET }` map of clients.
  * @param {Record<string, string|undefined>} [options.env] Environment source;
- *   defaults to `process.env`.
+ *   defaults to `process.env`. Ignored when `options.config` is given.
+ * @param {object} [options.config] Config object returned by `loadConfig()`.
+ *   Tests pass an explicit object so they do not depend on environment values.
  * @param {object} [options.streamLimits] Override stream limits for tests.
  * @param {object} [options.store] Persistence handle from `openStore`. Tests
  *   inject a memory driver; production passes the migrated file store.
@@ -86,6 +78,7 @@ export function createApp({
   horizon,
   rpc,
   env = process.env,
+  config,
   streamLimits,
   store = null,
   sponsorLedger,
@@ -96,6 +89,7 @@ export function createApp({
   auth: authOverrides,
   transactions: transactionOptions,
 } = {}) {
+  const cfg = config ?? loadConfigOrThrow(env);
   const {
     network: NETWORK,
     passphrase: NETWORK_PASSPHRASE,
@@ -103,10 +97,13 @@ export function createApp({
     friendbotUrl: FRIENDBOT_URL,
     explorerBase: EXPLORER_BASE,
     sorobanRpcUrl: SOROBAN_RPC_URL,
-  } = resolveNetwork(env);
+  } = cfg.network;
 
   /** Kitewell contract id per network, `null` where none is configured. */
-  const contractIds = resolveContractIds(env, NETWORK);
+  const contractIds = resolveContractIds(
+    { ...env, KITEWELL_CONTRACT_ID: cfg.contractId ?? "" },
+    NETWORK,
+  );
 
   /** Horizon servers created lazily per network, so a read for one network
    * can never reuse a client pointed at another network's Horizon. */
@@ -146,10 +143,23 @@ export function createApp({
     return serversByNetwork.get(network);
   }
 
+  // The configured network keeps its env URL overrides; any other network
+  // uses its own preset URLs.
+  function applyNetworkOverrides(network) {
+    if (!network) return null;
+    const isConfigured = network.network === NETWORK;
+    return {
+      ...network,
+      horizonUrl: isConfigured ? HORIZON_URL : network.horizonUrl,
+      friendbotUrl: isConfigured ? FRIENDBOT_URL : network.friendbotUrl,
+      explorerBase: isConfigured ? EXPLORER_BASE : network.explorerBase,
+      sorobanRpcUrl: isConfigured ? SOROBAN_RPC_URL : network.sorobanRpcUrl,
+    };
+  }
+
   /**
-   * Resolve `?network=` (or the `x-kitewell-network` header) for a read.
-   * Sends a 400 and returns `null` for an unsupported value so every route
-   * rejects unknown networks the same way.
+   * Resolve the request's network for a route that validates its own input.
+   * Sends a 400 and returns `null` for an unsupported value.
    */
   function requestNetwork(req, res, requested = req.query.network ?? req.get("x-kitewell-network")) {
     let config;
@@ -159,24 +169,19 @@ export function createApp({
       res.status(400).json({ error: err.message });
       return null;
     }
-
-    // The configured network keeps its env URL overrides; any other network
-    // uses its own preset URLs.
-    const isConfigured = config.network === NETWORK;
-    return {
-      ...config,
-      horizonUrl: isConfigured ? HORIZON_URL : config.horizonUrl,
-      friendbotUrl: isConfigured ? FRIENDBOT_URL : config.friendbotUrl,
-      explorerBase: isConfigured ? EXPLORER_BASE : config.explorerBase,
-      sorobanRpcUrl: isConfigured ? SOROBAN_RPC_URL : config.sorobanRpcUrl,
-    };
+    return applyNetworkOverrides(config);
   }
 
+  function networkConfigFor(requested) {
+    return applyNetworkOverrides(resolveRequestNetwork(requested));
+  }
+
+  const effectiveEnv = configToEnv(cfg);
   const app = express();
   // Forwarded addresses are ignored unless a trusted proxy is configured.
   app.set("trust proxy", parseTrustProxy(env.TRUST_PROXY));
-  const sponsorService = env.SPONSOR_SEED ? createSponsorService({
-    env: { ...env, NETWORK, HORIZON_URL, SOROBAN_RPC_URL, KITEWELL_CONTRACT_ID: contractIds[NETWORK] ?? "" }, passphrase: NETWORK_PASSPHRASE, horizon: serverFor(NETWORK),
+  const sponsorService = effectiveEnv.SPONSOR_SEED ? createSponsorService({
+    env: { ...effectiveEnv, NETWORK, HORIZON_URL, SOROBAN_RPC_URL, KITEWELL_CONTRACT_ID: contractIds[NETWORK] ?? "" }, passphrase: NETWORK_PASSPHRASE, horizon: serverFor(NETWORK),
     ledger: sponsorLedger, rpc: sponsorRpc, fetchRoot: sponsorFetchRoot, clock: sponsorClock,
   }) : null;
   app.locals.sponsorService = sponsorService;
@@ -236,6 +241,15 @@ export function createApp({
     transactionService.close();
     if (!store) void persistence.close();
   };
+  const multisigProposals = store
+    ? createMultisigProposalService({
+        store,
+        serverFor,
+        resolveNetwork: networkConfigFor,
+      })
+    : null;
+  app.locals.multisigProposals = multisigProposals;
+  app.locals.closeMultisigProposals = () => multisigProposals?.close();
   const readCache = new Map();
   const cacheVersion = new Map();
   const balanceHistoryCache = createCacheTtlMap({ ttlMs: 60_000 });
@@ -330,7 +344,8 @@ export function createApp({
       .json(formatErrorResponse("AUTH_ERROR", "Authentication request failed."));
   }
 
-  app.get("/health", (_req, res) => {
+  app.get("/health", (req, res) => {
+    if (!validateRouteRequest("health", req, res)) return;
     res.json({
       ok: true,
       service: "kitewell-backend",
@@ -347,8 +362,9 @@ export function createApp({
     });
   }
 
-  app.get("/api/sponsor/readiness", async (_req, res) => {
+  app.get("/api/sponsor/readiness", async (req, res) => {
     if (!sponsorService) return res.status(503).json({ ready: false, reason: "not_configured" });
+    if (!validateRouteRequest("sponsorReadiness", req, res)) return;
     try {
       const balance = await sponsorService.balance();
       res.status(balance < sponsorService.limits.lowBalance ? 503 : 200).json({
@@ -362,12 +378,15 @@ export function createApp({
 
   app.get("/api/sponsor/challenge/:subject", (req, res) => {
     if (!sponsorService) return res.status(503).json({ error: "Sponsor service unavailable." });
-    try { res.json(sponsorService.auth.challenge(req.params.subject)); }
+    const parsed = validateRouteRequest("sponsorChallenge", req, res);
+    if (!parsed) return;
+    try { res.json(sponsorService.auth.challenge(parsed.params.subject)); }
     catch (error) { sponsorError(res, error); }
   });
 
   app.post("/api/sponsor/session", async (req, res) => {
     if (!sponsorService) return res.status(503).json({ error: "Sponsor service unavailable." });
+    if (!validateRouteRequest("sponsorSession", req, res)) return;
     try {
       const session = sponsorService.auth.open(req.body?.id, req.body?.xdr);
       await recordAudit(req, {
@@ -391,6 +410,7 @@ export function createApp({
   app.post("/api/sponsor/fee-bump", async (req, res) => {
     const id = randomUUID();
     if (!sponsorService) return res.status(503).json({ error: "Sponsor service unavailable.", requestId: id });
+    if (!validateRouteRequest("sponsorFeeBump", req, res)) return;
     let subject = null;
     try {
       subject = sponsorService.auth.subject(req.get("authorization"));
@@ -422,11 +442,155 @@ export function createApp({
     }
   });
 
+  function multisigError(res, error) {
+    const status = Number.isInteger(error?.status)
+      ? error.status
+      : error?.response
+        ? 502
+        : 400;
+    return res.status(status).json({
+      error: status === 502
+        ? "Multisig proposal service is unavailable."
+        : error?.message || "Multisig proposal request failed.",
+    });
+  }
+
+  function multisigAuthorization(req) {
+    const authorization = typeof req?.get === "function"
+      ? req.get("authorization")
+      : req?.headers?.authorization;
+    return multisigProposals.authenticate(authorization);
+  }
+
+  app.post("/api/multisig/auth/challenge", (req, res) => {
+    if (!multisigProposals) {
+      return res.status(503).json({ error: "Multisig proposal store is not available." });
+    }
+    try {
+      const network = req.body?.network ?? req.query?.network ?? req.get("x-kitewell-network") ?? NETWORK;
+      res.json(multisigProposals.challenge(req.body?.account, network));
+    } catch (error) {
+      multisigError(res, error);
+    }
+  });
+
+  app.post("/api/multisig/auth/session", (req, res) => {
+    if (!multisigProposals) {
+      return res.status(503).json({ error: "Multisig proposal store is not available." });
+    }
+    try {
+      res.json(multisigProposals.openSession(req.body?.id, req.body?.xdr));
+    } catch (error) {
+      multisigError(res, error);
+    }
+  });
+
+  app.get("/api/multisig/proposals", async (req, res) => {
+    if (!multisigProposals) {
+      return res.status(503).json({ error: "Multisig proposal store is not available." });
+    }
+    try {
+      const session = multisigAuthorization(req);
+      res.json(await multisigProposals.list(session));
+    } catch (error) {
+      multisigError(res, error);
+    }
+  });
+
+  app.post("/api/multisig/proposals", async (req, res) => {
+    if (!multisigProposals) {
+      return res.status(503).json({ error: "Multisig proposal store is not available." });
+    }
+    try {
+      const session = multisigAuthorization(req);
+      if (req.body?.network != null && req.body.network !== session.network) {
+        return res.status(400).json({ error: "Proposal network must match the authenticated session." });
+      }
+      const proposal = await multisigProposals.create({
+        ...session,
+        xdr: req.body?.xdr,
+        description: req.body?.description,
+      });
+      res.status(201).json(proposal);
+    } catch (error) {
+      multisigError(res, error);
+    }
+  });
+
+  app.get("/api/multisig/proposals/:id", async (req, res) => {
+    if (!multisigProposals) {
+      return res.status(503).json({ error: "Multisig proposal store is not available." });
+    }
+    try {
+      const proposal = await multisigProposals.get({
+        ...multisigAuthorization(req),
+        id: req.params.id,
+      });
+      if (!proposal) return res.status(404).json({ error: "Proposal not found." });
+      res.json(proposal);
+    } catch (error) {
+      multisigError(res, error);
+    }
+  });
+
+  app.delete("/api/multisig/proposals/:id", async (req, res) => {
+    if (!multisigProposals) {
+      return res.status(503).json({ error: "Multisig proposal store is not available." });
+    }
+    try {
+      const removed = await multisigProposals.remove({
+        ...multisigAuthorization(req),
+        id: req.params.id,
+      });
+      if (!removed) return res.status(404).json({ error: "Proposal not found." });
+      res.status(204).end();
+    } catch (error) {
+      multisigError(res, error);
+    }
+  });
+
+  app.post("/api/multisig/proposals/:id/signatures", async (req, res) => {
+    if (!multisigProposals) {
+      return res.status(503).json({ error: "Multisig proposal store is not available." });
+    }
+    try {
+      const proposal = await multisigProposals.addSignatures({
+        ...multisigAuthorization(req),
+        id: req.params.id,
+        xdr: req.body?.xdr,
+        signature: req.body?.signature,
+      });
+      if (!proposal) return res.status(404).json({ error: "Proposal not found." });
+      res.json(proposal);
+    } catch (error) {
+      multisigError(res, error);
+    }
+  });
+
+  app.post("/api/multisig/proposals/:id/submit", async (req, res) => {
+    if (!multisigProposals) {
+      return res.status(503).json({ error: "Multisig proposal store is not available." });
+    }
+    try {
+      const proposal = await multisigProposals.submit({
+        ...multisigAuthorization(req),
+        id: req.params.id,
+      });
+      if (!proposal) return res.status(404).json({ error: "Proposal not found." });
+      res.json(proposal);
+    } catch (error) {
+      multisigError(res, error);
+    }
+  });
+
   app.get("/api/network", async (req, res) => {
+    const parsed = validateRouteRequest("network", req, res);
+    if (!parsed) return;
     // Without a selection this describes the server's own network.
     const selected = req.query.network ?? req.get("x-kitewell-network");
-    const network = requestNetwork(req, res, selected ?? NETWORK);
-    if (!network) return;
+    const network = applyNetworkOverrides(
+      selected === undefined ? resolveRequestNetwork(NETWORK) : parsed.network,
+    );
     const contractId = contractIds[network.network];
     let instance = { status: contractId ? "configured" : "not_deployed", wasmHash: null };
     if (contractId) {
@@ -447,10 +611,8 @@ export function createApp({
     });
   });
 
-  function registryRequest(req, res) {
-    const network = requestNetwork(req, res);
-    if (!network) return null;
-    const contractId = contractIds[network.network];
+  function registryRequest(network, res) {
+    const contractId = network ? contractIds[network.network] : null;
     if (!contractId) {
       res.status(503).json({ error: "Kitewell contract is not configured" });
       return null;
@@ -469,7 +631,9 @@ export function createApp({
   }
 
   app.get("/api/registry", async (req, res) => {
-    const network = registryRequest(req, res);
+    const parsed = validateRouteRequest("registry", req, res);
+    if (!parsed) return;
+    const network = registryRequest(applyNetworkOverrides(parsed.network), res);
     if (!network) return;
     const client = rpcFor(network.network);
     const { contractId } = network;
@@ -497,17 +661,11 @@ export function createApp({
   });
 
   app.get("/api/registry/builders", async (req, res) => {
-    const network = registryRequest(req, res);
+    const parsed = validateRouteRequest("registryBuilders", req, res);
+    if (!parsed) return;
+    const network = registryRequest(applyNetworkOverrides(parsed.network), res);
     if (!network) return;
-    let start;
-    let limit;
-    try {
-      start = pageNumber(req.query.start, 0, "start", 0);
-      limit = pageNumber(req.query.limit, 10, "limit", 1);
-      if (limit > BUILDER_PAGE_MAX) throw new Error("Invalid limit");
-    } catch (error) {
-      return res.status(400).json({ error: error.message });
-    }
+    const { start, limit } = parsed.query;
     const client = rpcFor(network.network);
     const { contractId } = network;
     try {
@@ -530,12 +688,11 @@ export function createApp({
   });
 
   app.get("/api/registry/builders/:address", async (req, res) => {
-    const network = registryRequest(req, res);
+    const parsed = validateRouteRequest("registryBuilder", req, res);
+    if (!parsed) return;
+    const network = registryRequest(applyNetworkOverrides(parsed.network), res);
     if (!network) return;
-    const { address } = req.params;
-    if (!StellarSdk.StrKey.isValidEd25519PublicKey(address)) {
-      return res.status(400).json({ error: "Invalid Stellar public key" });
-    }
+    const { address } = parsed.params;
     try {
       const name = readValue(await rpcFor(network.network)
         .simulateRead(network.contractId, "get_builder", [address]));
@@ -547,13 +704,10 @@ export function createApp({
   });
 
   app.get("/api/account/:address", async (req, res) => {
-    const { address } = req.params;
-    if (!StellarSdk.StrKey.isValidEd25519PublicKey(address)) {
-      return res.status(400).json({ error: "Invalid Stellar public key" });
-    }
-
-    const network = requestNetwork(req, res);
-    if (!network) return;
+    const parsed = validateRouteRequest("account", req, res);
+    if (!parsed) return;
+    const { address } = parsed.params;
+    const network = applyNetworkOverrides(parsed.network);
     const key = cacheKey(network.network, address, "account");
     const owner = accountKey(network.network, address);
     const version = cacheVersion.get(owner) || 0;
@@ -651,7 +805,9 @@ export function createApp({
   });
 
   app.get("/api/accounts", async (req, res) => {
-    const rawAddresses = req.query.addresses;
+    const parsed = validateRouteRequest("accounts", req, res);
+    if (!parsed) return;
+    const rawAddresses = parsed.query.addresses;
     if (typeof rawAddresses !== "string" || rawAddresses.length === 0) {
       return res.status(400).json({ error: "Missing addresses query parameter" });
     }
@@ -664,8 +820,7 @@ export function createApp({
     }
     const addresses = [...new Set(requestedAddresses.map((address) => address.trim()))];
 
-    const network = requestNetwork(req, res);
-    if (!network) return;
+    const network = applyNetworkOverrides(parsed.network);
 
     const results = await Promise.all(addresses.map(async (address) => {
       if (!StellarSdk.StrKey.isValidEd25519PublicKey(address)) {
@@ -727,16 +882,11 @@ export function createApp({
   });
 
   app.get("/api/payments/:address", async (req, res) => {
-    const { address } = req.params;
-    const limit = Math.min(Number(req.query.limit) || 15, 50);
-    const cursor = req.query.cursor;
-
-    if (!StellarSdk.StrKey.isValidEd25519PublicKey(address)) {
-      return res.status(400).json({ error: "Invalid Stellar public key" });
-    }
-
-    const network = requestNetwork(req, res);
-    if (!network) return;
+    const parsed = validateRouteRequest("payments", req, res);
+    if (!parsed) return;
+    const { address } = parsed.params;
+    const { limit, cursor } = parsed.query;
+    const network = applyNetworkOverrides(parsed.network);
     const key = cacheKey(network.network, address, `payments:${limit}:${cursor ?? ""}`);
     const owner = accountKey(network.network, address);
     const version = cacheVersion.get(owner) || 0;
@@ -802,15 +952,17 @@ export function createApp({
   });
 
   app.get("/api/registry/events", async (req, res) => {
+    const parsed = validateRouteRequest("registryEvents", req, res);
+    if (!parsed) return;
     if (!store) {
       return res.status(503).json({ error: "Registry store is not available" });
     }
     try {
       const page = await listRegistryEvents(store, {
-        cursor: req.query.cursor,
-        limit: req.query.limit,
-        kind: req.query.kind,
-        address: req.query.address,
+        cursor: parsed.query.cursor,
+        limit: parsed.query.limit,
+        kind: parsed.query.kind,
+        address: parsed.query.address,
       });
       res.json(page);
     } catch (err) {
@@ -820,8 +972,10 @@ export function createApp({
   });
 
   app.get("/api/stream/account/:address", (req, res) => {
-    const network = requestNetwork(req, res);
-    if (network) gateway.handle(req, res, network);
+    const parsed = validateRouteRequest("streamAccount", req, res);
+    if (!parsed) return;
+    const network = applyNetworkOverrides(parsed.network);
+    gateway.handle(req, res, network);
   });
 
   // --- SEP-10 authentication --------------------------------------------
@@ -940,7 +1094,9 @@ export function createApp({
         .json(formatErrorResponse("AUTH_NOT_CONFIGURED", "Authentication is not configured."));
     }
     authService.requireMiddleware()(req, res, () => {
-      if (!auditOperators.includes(req.subject)) {
+      // A token proves control of the key on one network only; an operator
+      // token minted for another network must not open this network's log.
+      if (req.auth?.network !== NETWORK || !auditOperators.includes(req.subject)) {
         return res
           .status(403)
           .json(formatErrorResponse("FORBIDDEN", "This account is not an audit operator."));

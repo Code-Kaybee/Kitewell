@@ -53,20 +53,21 @@ function account() {
   };
 }
 
-function fixture(passphrase = getActiveNetwork().passphrase) {
-  const tx = new StellarSdk.TransactionBuilder(
+function payment() {
+  return StellarSdk.Operation.payment({
+    destination: outsider.publicKey(),
+    asset: StellarSdk.Asset.native(),
+    amount: "1",
+  });
+}
+
+function fixture(passphrase = getActiveNetwork().passphrase, operations = [payment()]) {
+  const builder = new StellarSdk.TransactionBuilder(
     new StellarSdk.Account(source.publicKey(), "1"),
     { fee: "100", networkPassphrase: passphrase }
-  )
-    .addOperation(
-      StellarSdk.Operation.payment({
-        destination: outsider.publicKey(),
-        asset: StellarSdk.Asset.native(),
-        amount: "1",
-      })
-    )
-    .setTimeout(0)
-    .build();
+  );
+  operations.forEach((operation) => builder.addOperation(operation));
+  const tx = builder.setTimeout(0).build();
   tx.sign(source);
   return tx;
 }
@@ -134,7 +135,81 @@ describe("multi-sig envelope co-signing", () => {
   });
 
   it("refuses to submit below the medium threshold", async () => {
-    await expect(submitMultisigEnvelope(fixture().toXDR())).rejects.toThrow(/below the medium/);
+    await expect(submitMultisigEnvelope(fixture().toXDR())).rejects.toThrow(
+      /below its medium threshold \(2\)/
+    );
     expect(submitTransactionMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("threshold per envelope", () => {
+  const passphrase = () => getActiveNetwork().passphrase;
+
+  it("submits a low-threshold envelope (bump sequence) with one signature", async () => {
+    const tx = fixture(passphrase(), [StellarSdk.Operation.bumpSequence({ bumpTo: "5" })]);
+    const summary = await inspectMultisigEnvelope(tx.toXDR());
+    expect(summary.required).toEqual({ level: "low", threshold: 1, met: true });
+    expect(summary.meets.medium).toBe(false);
+
+    await expect(submitMultisigEnvelope(tx.toXDR())).resolves.toEqual({ hash: "ok" });
+    expect(submitTransactionMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("submits a low-threshold allow-trust envelope with one signature", async () => {
+    const tx = fixture(passphrase(), [
+      StellarSdk.Operation.allowTrust({ trustor: outsider.publicKey(), assetCode: "USD", authorize: 1 }),
+    ]);
+    await expect(submitMultisigEnvelope(tx.toXDR())).resolves.toEqual({ hash: "ok" });
+  });
+
+  it("refuses a signer change that meets medium but not high", async () => {
+    loadAccountMock.mockImplementation(async () => ({
+      ...account(),
+      thresholds: { low_threshold: 1, med_threshold: 2, high_threshold: 3 },
+    }));
+    const tx = fixture(passphrase(), [
+      StellarSdk.Operation.setOptions({ signer: { ed25519PublicKey: outsider.publicKey(), weight: 1 } }),
+    ]);
+    tx.sign(cosigner);
+
+    const summary = await inspectMultisigEnvelope(tx.toXDR());
+    expect(summary.meets.medium).toBe(true);
+    expect(summary.required).toEqual({ level: "high", threshold: 3, met: false });
+    await expect(submitMultisigEnvelope(tx.toXDR())).rejects.toThrow(/below its high threshold \(3\)/);
+    expect(submitTransactionMock).not.toHaveBeenCalled();
+  });
+
+  it("treats a home-domain-only set-options as medium", async () => {
+    const tx = fixture(passphrase(), [StellarSdk.Operation.setOptions({ homeDomain: "example.com" })]);
+    tx.sign(cosigner);
+    const summary = await inspectMultisigEnvelope(tx.toXDR());
+    expect(summary.required).toEqual({ level: "medium", threshold: 2, met: true });
+    await expect(submitMultisigEnvelope(tx.toXDR())).resolves.toEqual({ hash: "ok" });
+  });
+
+  it("needs the signers of an operation's own source account", async () => {
+    const other = StellarSdk.Keypair.random();
+    loadAccountMock.mockImplementation(async (id) =>
+      id === other.publicKey()
+        ? {
+            signers: [{ key: other.publicKey(), weight: 1, type: "ed25519_public_key" }],
+            thresholds: { low_threshold: 0, med_threshold: 0, high_threshold: 0 },
+          }
+        : account()
+    );
+    const op = StellarSdk.Operation.payment({
+      source: other.publicKey(),
+      destination: outsider.publicKey(),
+      asset: StellarSdk.Asset.native(),
+      amount: "1",
+    });
+    const tx = fixture(passphrase(), [StellarSdk.Operation.bumpSequence({ bumpTo: "5" }), op]);
+
+    await expect(submitMultisigEnvelope(tx.toXDR())).rejects.toThrow(
+      new RegExp(`${other.publicKey()} has signature weight 0, below its medium threshold \\(1\\)`)
+    );
+
+    tx.sign(other);
+    await expect(submitMultisigEnvelope(tx.toXDR())).resolves.toEqual({ hash: "ok" });
   });
 });

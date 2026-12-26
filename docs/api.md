@@ -2,6 +2,32 @@
 
 Base URL: `http://localhost:8787` (default).
 
+## Parameter validation
+
+Every route's path and query parameters are validated by one declarative layer
+(`backend/src/routeValidation.js`, `ROUTE_SCHEMAS`). The route table is plain
+data and can be read by a spec or documentation generator.
+
+- Address, pagination, network and cursor rules reuse `addressValidate.js`,
+  `paginationParams.js` and `networkConfig.js`.
+- Invalid input returns `400` with the shared error shape:
+  `{ "error": { "code": "invalid_limit", "message": "..." } }`.
+- Unknown query parameters are **rejected** with `code: "unknown_query"` on
+  every route. They are never ignored silently.
+- `limit` must be a whole number inside the route's bounds; negative,
+  fractional, non-numeric and oversized values are rejected.
+- `cursor` is trimmed, limited to 256 characters and checked for allowed
+  characters before it reaches Horizon.
+- Validation failures never call Horizon or Soroban RPC.
+
+`GET /api/payments/:address` accepts `limit` 1–50 (default 15) and a cursor
+matching `[A-Za-z0-9._-]+`. `GET /api/registry/builders` accepts `start`
+0–4294967295 (default 0) and `limit` 1–50 (default 10).
+`GET /api/registry/events` accepts `limit` 1–200 (default 50), a cursor,
+`kind` (1–64 characters) and an Ed25519 `address`. The stream route accepts
+`types` as a comma-separated list of `payments` and/or `effects`, a numeric
+Horizon `cursor` (`123` or `123-0`) and `network`.
+
 ## Fee-bump sponsorship
 
 The optional sponsor is enabled only with `SPONSOR_SEED` and a valid `KITEWELL_CONTRACT_ID`. The server requires Node.js 22.13+ for its SQLite decision ledger. At startup it checks that Horizon reports the configured network passphrase and that its funded sponsor account can be read. The seed is never returned or logged. See `backend/.env.example` for policy ceilings and quota settings.
@@ -15,6 +41,46 @@ Each refusal includes `{ "error": "plain-language reason", "rule": "policy rule"
 `GET /api/sponsor/readiness` reports the public sponsor address, native balance in stroops and low-balance threshold, or a `503` reason. Existing `/health` remains a liveness check. The sponsor routes also use the API's per-IP rate limit. Sessions are in memory and end on server restart; the quota/audit ledger is durable. A deployment with multiple instances must share one local SQLite volume and use sticky routing for sessions.
 
 The Lab can request sponsorship for a signed inner envelope or for a prepared `register` invoke. A refusal leaves the self-pay route available. Sponsor signatures pay fees only; the user's wallet must still sign the inner transaction.
+
+---
+
+## Multisig proposal inbox
+
+Multisig proposal routes require a short-lived bearer session authenticated by a
+wallet-signed challenge. The account address in the challenge request is only a
+claim; the session is issued only after the signature verifies for that
+account, challenge hash, and selected network. Sessions last 15 minutes and are
+kept in memory.
+
+1. `POST /api/multisig/auth/challenge` with
+   `{ "account": "G…", "network": "TESTNET" }` returns `{ "id", "network",
+   "xdr" }`. Sign the challenge XDR with the account's wallet.
+2. `POST /api/multisig/auth/session` with `{ "id": "…", "xdr": "signed
+   challenge XDR" }` returns `{ "token", "account", "network", "expiresAt" }`.
+3. Send `Authorization: Bearer <token>` to the proposal routes. The token
+   determines the caller and network; caller identity is never accepted from
+   proposal request fields.
+
+| Method and route | Description |
+|-----------------|-------------|
+| `POST /api/multisig/proposals` | Create a proposal from `{ "xdr": "transaction envelope XDR", "description": "…" }`. The authenticated account must be a current signer on the transaction source or an operation source. |
+| `GET /api/multisig/proposals` | List proposals on the authenticated network where the current signer set includes the caller. |
+| `GET /api/multisig/proposals/:id` | Read a proposal when the caller remains a signer. |
+| `DELETE /api/multisig/proposals/:id` | Delete a proposal created by the authenticated caller. |
+| `POST /api/multisig/proposals/:id/signatures` | Merge signatures from `{ "xdr": "signed envelope" }` or `{ "signature": { "hint": "8 hex characters", "signature": "base64" } }`. Signatures are checked against the proposal hash and current signer set. |
+| `POST /api/multisig/proposals/:id/submit` | Submit a ready proposal. Repeated requests return its existing state rather than submitting a second time. |
+
+Proposal responses include the unsigned/current envelope XDR, deadline,
+collected and required signer weight, threshold level, signatures, and state:
+`collecting`, `ready`, `submitted`, `applied`, `failed`, or `expired`.
+Signer sets and thresholds are loaded from Horizon for every listing and before
+submission. Proposals expire at their inner transaction time bound (or after
+seven days when no bound is present). Expired rows are pruned on a schedule;
+the store is capped at 1,000 total proposals and 50 per source account, with
+deterministic oldest-first eviction and seven-day terminal-state retention.
+
+When the backend is unavailable, the frontend's paste-XDR co-signing flow
+remains available.
 
 ---
 
@@ -287,8 +353,8 @@ Loads an account from the selected network's Horizon and returns balances.
 
 | Status | Body | When |
 |--------|------|------|
-| 400 | `{ "error": "Invalid Stellar public key" }` | Bad address format |
-| 400 | `{ "error": "Unsupported network \"…\". Supported networks: TESTNET, FUTURENET." }` | Unknown `network` |
+| 400 | `{ "error": { "code": "invalid_address", "message": "Invalid Stellar public key" } }` | Bad address format |
+| 400 | `{ "error": { "code": "unsupported_network", "message": "Unsupported network \"…\". Supported networks: TESTNET, FUTURENET." } }` | Unknown `network` |
 | 404 | `{ "error": "Account not found on Testnet. Fund with Friendbot first." }` | Account doesn't exist on the selected network |
 | 502 | `{ "error": "Horizon request failed", "detail": "…" }` | Horizon unreachable |
 
@@ -447,8 +513,10 @@ GET /api/payments/GABC…?limit=15&cursor=9876543210-0
 
 | Status | Body | When |
 |--------|------|------|
-| 400 | `{ "error": "Invalid Stellar public key" }` | Bad address format |
-| 400 | `{ "error": "Unsupported network \"…\". Supported networks: TESTNET, FUTURENET." }` | Unknown `network` |
+| 400 | `{ "error": { "code": "invalid_address", "message": "Invalid Stellar public key" } }` | Bad address format |
+| 400 | `{ "error": { "code": "unsupported_network", "message": "Unsupported network \"…\". Supported networks: TESTNET, FUTURENET." } }` | Unknown `network` |
+| 400 | `{ "error": { "code": "limit_out_of_range", "message": "limit must be between 1 and 50" } }` | `limit` outside 1–50 or not a whole number |
+| 400 | `{ "error": { "code": "invalid_cursor", "message": "Invalid cursor" } }` | Cursor too long or has unsupported characters |
 | 400 | `{ "error": "Invalid cursor" }` | Horizon rejected the `cursor` (HTTP 400) |
 | 502 | `{ "error": "Could not load payments", "detail": "…" }` | Horizon unreachable |
 

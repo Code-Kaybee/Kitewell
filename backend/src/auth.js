@@ -157,7 +157,8 @@ function signerWeightFromAccount(account, masterKey) {
     .filter((signer) => signer && typeof signer.key === "string")
     .map((signer) => ({
       key: signer.key,
-      weight: Number(signer.weight) || 1,
+      // A weight-0 signer has been disabled on the account and must stay 0.
+      weight: Number(signer.weight) || 0,
     }));
   return { signers, threshold };
 }
@@ -206,6 +207,11 @@ export function createAuthService({
   async function issueChallenge({ account, network = DEFAULT_NETWORK, requestId = null } = {}) {
     if (!StellarSdk.StrKey.isValidEd25519PublicKey(account)) {
       throw new AuthError(400, "INVALID_ACCOUNT", "A valid Stellar public key (G…) is required.");
+    }
+    // The server signs every challenge, so its own key could otherwise
+    // redeem a challenge for itself without any client signature.
+    if (account === serverPublicKey) {
+      throw new AuthError(400, "INVALID_ACCOUNT", "The server signing account cannot authenticate.");
     }
     let config;
     try {
@@ -328,7 +334,9 @@ export function createAuthService({
     let signedWeight = 0;
     let matched = 0;
     for (const signer of signers) {
-      if (signer.weight <= 0) continue;
+      if (!(signer.weight > 0)) continue;
+      // The server signature is on every challenge; it never counts as a client signer.
+      if (signer.key === serverPublicKey) continue;
       let keypair;
       try {
         keypair = StellarSdk.Keypair.fromPublicKey(signer.key);

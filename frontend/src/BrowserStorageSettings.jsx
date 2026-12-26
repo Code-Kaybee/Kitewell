@@ -8,6 +8,7 @@ const titles = {
   accountSnapshot: "Offline account snapshot",
   contracts: "Contracts deployed from the Lab",
   watchlist: "Watched accounts",
+  contacts: "Address book",
 };
 
 export default function BrowserStorageSettings() {

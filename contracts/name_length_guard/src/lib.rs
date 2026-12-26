@@ -4,11 +4,30 @@
 
 mod name;
 
-use soroban_sdk::{contract, contractimpl, Env, String};
+use soroban_sdk::{contract, contractimpl, contractmeta, Env, String};
 
 pub use name::{
     is_valid_builder_name, validate_builder_name, NameError, MAX_NAME_LEN, MIN_NAME_LEN,
 };
+
+/// Interface revision of the guard's entry points.
+///
+/// Keep in sync with the `interface_version` contract metadata entry.
+pub const INTERFACE_VERSION: u32 = 1;
+
+contractmeta!(key = "name", val = "Name Length Guard");
+contractmeta!(
+    key = "desc",
+    val = "Length and character guard for Kitewell builder names"
+);
+contractmeta!(
+    key = "source_repo",
+    val = "https://github.com/Kitewell-lab/Kitewell"
+);
+contractmeta!(key = "version", val = env!("CARGO_PKG_VERSION"));
+contractmeta!(key = "interface_version", val = "1");
+#[cfg(has_build_commit)]
+contractmeta!(key = "commit", val = env!("KITEWELL_BUILD_COMMIT_VALUE"));
 
 #[contract]
 pub struct NameLengthGuard;

@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_call:
   push:
     branches: [main]
   pull_request:
@@ -72,6 +73,40 @@ jobs:
       - name: Run frontend DOM tests
         run: npm test -w frontend -- .test.jsx
 
+  frontend-bundle-budget:
+    name: Frontend bundle budget
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build frontend
+        run: npm run build -w frontend
+
+      # Measures the actual dist/ output and exits non-zero when the entry or
+      # total budget in frontend/bundle-budget.json is exceeded.
+      - name: Check bundle budgets
+        run: npm run bundle:report -w frontend
+
+      - name: Upload bundle report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: frontend-bundle-report
+          path: |
+            frontend/dist/bundle-report.json
+            frontend/dist/bundle-report.txt
+          if-no-files-found: warn
+
   backend-tests:
     name: Backend tests
     runs-on: ubuntu-latest
@@ -93,6 +128,50 @@ jobs:
       - name: Run backend tests
         run: npm test -w backend
 
+  backend-image:
+    name: Backend container image
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build backend image
+        run: docker build -f backend/Dockerfile -t kitewell-backend:ci .
+
+      - name: Start image, wait for health and read /api/network
+        run: |
+          set -euo pipefail
+          docker run -d --name kitewell-backend \
+            -p 8787:8787 \
+            -e NETWORK=TESTNET \
+            -e STORE_DRIVER=memory \
+            -e RATE_LIMIT_MAX=100 \
+            kitewell-backend:ci
+          ready=0
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8787/health > /tmp/health.json; then ready=1; break; fi
+            sleep 1
+          done
+          if [ "$ready" != "1" ]; then
+            docker logs kitewell-backend || true
+            exit 1
+          fi
+          cat /tmp/health.json
+          curl -fsS http://127.0.0.1:8787/api/network > /tmp/network.json
+          node -e "const b = require('/tmp/network.json'); if (b.network !== 'TESTNET' || !b.passphrase || !b.horizonUrl) process.exit(1)"
+          test "$(docker inspect --format '{{.Config.User}}' kitewell-backend)" = "node"
+          docker inspect --format '{{json .Config.Healthcheck}}' kitewell-backend | grep -q '"Test"'
+
+      - name: Stop with SIGTERM and check clean exit
+        if: always()
+        run: |
+          set -euo pipefail
+          if docker inspect kitewell-backend >/dev/null 2>&1; then
+            docker stop -t 15 kitewell-backend || true
+            code=$(docker inspect --format '{{.State.ExitCode}}' kitewell-backend)
+            test "$code" = "0"
+          fi
+
   contract-tests:
     name: Contract tests
     runs-on: ubuntu-latest
@@ -100,7 +179,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up Rust
+      - name: Read pinned Rust toolchain
         id: rust-toolchain
         run: echo "channel=$(sed -n 's/^channel = \"\([^\"]*\)\"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
 
@@ -134,4 +213,6 @@ jobs:
           version: 25.2.0
 
       - name: Build all contract Wasm artifacts
+        env:
+          KITEWELL_BUILD_COMMIT: ${{ github.sha }}
         run: stellar contract build --manifest-path contracts/Cargo.toml --locked

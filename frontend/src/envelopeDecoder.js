@@ -11,6 +11,7 @@
  */
 
 import * as StellarSdk from "@stellar/stellar-sdk";
+import { deriveSigningRequirements } from "./signingRequirements";
 import { getActiveNetwork } from "./network";
 
 const SCVAL_TYPE_NAMES = {
@@ -95,14 +96,7 @@ export function decodeArgument(scVal) {
   }
 }
 
-/** Render a decoded argument for the panel. */
-export function formatArgumentValue(argument) {
-  if (!argument) return "—";
-  if (argument.hex) return argument.hex;
-  if (argument.value === null || argument.value === undefined) return "void";
-  if (typeof argument.value === "string") return argument.value;
-  return JSON.stringify(argument.value);
-}
+export { formatArgumentValue } from "./argumentFormat";
 
 function assetLabel(asset) {
   if (!asset) return null;
@@ -216,5 +210,15 @@ export function decodeEnvelope(envelopeXdr, passphrase = getActiveNetwork().pass
       signature: toBase64(signature.signature()),
     })),
     operations: inner.operations.map(describeOperation),
+    signingRequirements: safeSigningRequirements(parsed),
   };
+}
+
+/** Signing requirements, or null when an operation is not understood. */
+function safeSigningRequirements(transaction) {
+  try {
+    return deriveSigningRequirements(transaction);
+  } catch {
+    return null;
+  }
 }

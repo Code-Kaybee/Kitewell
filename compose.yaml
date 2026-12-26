@@ -1,0 +1,39 @@
+# Run the Kitewell backend with one command:
+#   cp backend/.env.example backend/.env   # first time only; edit values as needed
+#   docker compose up --build
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    image: kitewell-backend:local
+    env_file:
+      - backend/.env
+    environment:
+      # The container always listens on 8787; publish another host port with
+      # BACKEND_PORT=9000 to keep backend/.env unchanged.
+      PORT: "8787"
+    ports:
+      - "${BACKEND_PORT:-8787}:8787"
+    restart: unless-stopped
+    # The image needs no writable path except the mounted data directory.
+    read_only: true
+    tmpfs:
+      - /tmp
+    volumes:
+      - backend-data:/data
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:8787/health').then((res) => process.exit(res.ok ? 0 : 1)).catch(() => process.exit(1))"
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    stop_signal: SIGTERM
+    stop_grace_period: 15s
+
+volumes:
+  backend-data:
