@@ -349,7 +349,7 @@ export async function fetchHorizonRoot(horizonUrl, { timeoutMs = HORIZON_ROOT_TI
 }
 
 async function multisigRequest(path, { token, method = "GET", body } = {}) {
-  const response = await fetch(`${API_BASE}/api/multisig${path}`, {
+  const response = await fetch(`${requireApiBase()}/api/multisig${path}`, {
     method,
     headers: {
       ...(body === undefined ? {} : { "Content-Type": "application/json" }),
