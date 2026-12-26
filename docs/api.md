@@ -44,6 +44,46 @@ The Lab can request sponsorship for a signed inner envelope or for a prepared `r
 
 ---
 
+## Multisig proposal inbox
+
+Multisig proposal routes require a short-lived bearer session authenticated by a
+wallet-signed challenge. The account address in the challenge request is only a
+claim; the session is issued only after the signature verifies for that
+account, challenge hash, and selected network. Sessions last 15 minutes and are
+kept in memory.
+
+1. `POST /api/multisig/auth/challenge` with
+   `{ "account": "G…", "network": "TESTNET" }` returns `{ "id", "network",
+   "xdr" }`. Sign the challenge XDR with the account's wallet.
+2. `POST /api/multisig/auth/session` with `{ "id": "…", "xdr": "signed
+   challenge XDR" }` returns `{ "token", "account", "network", "expiresAt" }`.
+3. Send `Authorization: Bearer <token>` to the proposal routes. The token
+   determines the caller and network; caller identity is never accepted from
+   proposal request fields.
+
+| Method and route | Description |
+|-----------------|-------------|
+| `POST /api/multisig/proposals` | Create a proposal from `{ "xdr": "transaction envelope XDR", "description": "…" }`. The authenticated account must be a current signer on the transaction source or an operation source. |
+| `GET /api/multisig/proposals` | List proposals on the authenticated network where the current signer set includes the caller. |
+| `GET /api/multisig/proposals/:id` | Read a proposal when the caller remains a signer. |
+| `DELETE /api/multisig/proposals/:id` | Delete a proposal created by the authenticated caller. |
+| `POST /api/multisig/proposals/:id/signatures` | Merge signatures from `{ "xdr": "signed envelope" }` or `{ "signature": { "hint": "8 hex characters", "signature": "base64" } }`. Signatures are checked against the proposal hash and current signer set. |
+| `POST /api/multisig/proposals/:id/submit` | Submit a ready proposal. Repeated requests return its existing state rather than submitting a second time. |
+
+Proposal responses include the unsigned/current envelope XDR, deadline,
+collected and required signer weight, threshold level, signatures, and state:
+`collecting`, `ready`, `submitted`, `applied`, `failed`, or `expired`.
+Signer sets and thresholds are loaded from Horizon for every listing and before
+submission. Proposals expire at their inner transaction time bound (or after
+seven days when no bound is present). Expired rows are pruned on a schedule;
+the store is capped at 1,000 total proposals and 50 per source account, with
+deterministic oldest-first eviction and seven-day terminal-state retention.
+
+When the backend is unavailable, the frontend's paste-XDR co-signing flow
+remains available.
+
+---
+
 ## GET /api/registry/events
 
 Indexed Kitewell contract events in ledger order.

@@ -347,3 +347,70 @@ export async function fetchHorizonRoot(horizonUrl, { timeoutMs = HORIZON_ROOT_TI
   }
   return body;
 }
+
+async function multisigRequest(path, { token, method = "GET", body } = {}) {
+  const response = await fetch(`${requireApiBase()}/api/multisig${path}`, {
+    method,
+    headers: {
+      ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  const data = response.status === 204
+    ? null
+    : await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(data?.error || "Multisig proposal request failed.");
+  }
+  return data;
+}
+
+export function createMultisigAuthChallenge(account, network) {
+  return multisigRequest("/auth/challenge", {
+    method: "POST",
+    body: { account, network },
+  });
+}
+
+export function openMultisigAuthSession(id, xdr) {
+  return multisigRequest("/auth/session", {
+    method: "POST",
+    body: { id, xdr },
+  });
+}
+
+export function fetchMultisigProposals(token) {
+  return multisigRequest("/proposals", { token });
+}
+
+export function createMultisigProposal(token, { xdr, description = "", network }) {
+  return multisigRequest("/proposals", {
+    token,
+    method: "POST",
+    body: { xdr, description, network },
+  });
+}
+
+export function addMultisigProposalSignature(token, id, { xdr, signature }) {
+  return multisigRequest(`/proposals/${encodeURIComponent(id)}/signatures`, {
+    token,
+    method: "POST",
+    body: { ...(xdr ? { xdr } : {}), ...(signature ? { signature } : {}) },
+  });
+}
+
+export function submitMultisigProposal(token, id) {
+  return multisigRequest(`/proposals/${encodeURIComponent(id)}/submit`, {
+    token,
+    method: "POST",
+    body: {},
+  });
+}
+
+export function deleteMultisigProposal(token, id) {
+  return multisigRequest(`/proposals/${encodeURIComponent(id)}`, {
+    token,
+    method: "DELETE",
+  });
+}

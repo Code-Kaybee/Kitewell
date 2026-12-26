@@ -6,7 +6,7 @@
  * freighter.js so it loads on its own.
  */
 import * as StellarSdk from "@stellar/stellar-sdk";
-import { getActiveNetwork } from "./network";
+import { getActiveNetwork, getActiveNetworkId } from "./network";
 import {
   accountsCreatedInTransaction,
   deriveSigningRequirements,
@@ -16,6 +16,15 @@ import {
 import { assertWalletNetwork, signTransactionWithWallet } from "./walletAdapter";
 import { rememberSignedSubmission } from "./inflightStore";
 import { submitClassicTransaction } from "./classicPipeline";
+import {
+  addMultisigProposalSignature,
+  createMultisigAuthChallenge,
+  createMultisigProposal,
+  deleteMultisigProposal,
+  fetchMultisigProposals,
+  openMultisigAuthSession,
+  submitMultisigProposal,
+} from "./api";
 
 function toBytes(value) {
   if (value instanceof Uint8Array) return value;
@@ -332,4 +341,47 @@ export async function submitMultisigEnvelope(envelopeXdr) {
     networkId: lab.id,
     submit: (envelope) => getServer().submitTransaction(envelope),
   });
+}
+
+/** Authenticate a connected signer with a one-use network-bound wallet challenge. */
+export async function openMultisigProposalSession(publicKey) {
+  assertPublicKey(publicKey);
+  await assertFreighterNetworkMatches();
+  const network = getActiveNetwork();
+  const challenge = await createMultisigAuthChallenge(publicKey, network.id);
+  const unsigned = StellarSdk.TransactionBuilder.fromXDR(challenge.xdr, network.passphrase);
+  if (unsigned.source !== publicKey) {
+    throw new Error("The backend authentication challenge belongs to another account.");
+  }
+  const signed = await signWithFreighter(challenge.xdr, publicKey);
+  if (signed.hash().toString("hex") !== unsigned.hash().toString("hex")) {
+    throw new Error("The wallet returned a different authentication challenge.");
+  }
+  return openMultisigAuthSession(challenge.id, signed.toXDR());
+}
+
+export function listStoredMultisigProposals(token) {
+  return fetchMultisigProposals(token);
+}
+
+export function createStoredMultisigProposal(token, xdr, description = "") {
+  return createMultisigProposal(token, {
+    xdr,
+    description,
+    network: getActiveNetworkId(),
+  });
+}
+
+export async function signStoredMultisigProposal(token, proposal, publicKey) {
+  if (!proposal?.xdr) throw new Error("The proposal envelope is missing.");
+  const signed = await addSignatureToEnvelopeWithFreighter(proposal.xdr, publicKey);
+  return addMultisigProposalSignature(token, proposal.id, { xdr: signed.xdr });
+}
+
+export function submitStoredMultisigProposal(token, proposalId) {
+  return submitMultisigProposal(token, proposalId);
+}
+
+export function deleteStoredMultisigProposal(token, proposalId) {
+  return deleteMultisigProposal(token, proposalId);
 }

@@ -14,6 +14,7 @@ import { securityHeaders } from "./securityHeaders.js";
 import { resolveContractIds } from "./contractIds.js";
 import { createSorobanRpcClient, readContractInstance } from "./sorobanRpc.js";
 import { listRegistryEvents } from "./indexer.js";
+import { createMultisigProposalService } from "./multisigProposals.js";
 import { loadConfigOrThrow, configToEnv } from "./config.js";
 import { validateRouteRequest } from "./routeValidation.js";
 import { createCacheTtlMap } from "./cacheTtlMap.js";
@@ -152,6 +153,10 @@ export function createApp({
     return applyNetworkOverrides(config);
   }
 
+  function networkConfigFor(requested) {
+    return applyNetworkOverrides(resolveRequestNetwork(requested));
+  }
+
   const effectiveEnv = configToEnv(cfg);
   const app = express();
   // Forwarded addresses are ignored unless a trusted proxy is configured.
@@ -162,6 +167,15 @@ export function createApp({
   }) : null;
   app.locals.sponsorService = sponsorService;
   app.locals.store = store;
+  const multisigProposals = store
+    ? createMultisigProposalService({
+        store,
+        serverFor,
+        resolveNetwork: networkConfigFor,
+      })
+    : null;
+  app.locals.multisigProposals = multisigProposals;
+  app.locals.closeMultisigProposals = () => multisigProposals?.close();
   const readCache = new Map();
   const cacheVersion = new Map();
   const balanceHistoryCache = createCacheTtlMap({ ttlMs: 60_000 });
@@ -293,6 +307,147 @@ export function createApp({
       // The service records decisions made after authentication itself.
       if (!subject || error.rule === "request") sponsorService.store.audit(id, subject, innerHashForAudit(req.body?.innerXdr, NETWORK_PASSPHRASE), error.rule || "session");
       sponsorError(res, error, id);
+    }
+  });
+
+  function multisigError(res, error) {
+    const status = Number.isInteger(error?.status)
+      ? error.status
+      : error?.response
+        ? 502
+        : 400;
+    return res.status(status).json({
+      error: status === 502
+        ? "Multisig proposal service is unavailable."
+        : error?.message || "Multisig proposal request failed.",
+    });
+  }
+
+  function multisigAuthorization(req) {
+    const authorization = typeof req?.get === "function"
+      ? req.get("authorization")
+      : req?.headers?.authorization;
+    return multisigProposals.authenticate(authorization);
+  }
+
+  app.post("/api/multisig/auth/challenge", (req, res) => {
+    if (!multisigProposals) {
+      return res.status(503).json({ error: "Multisig proposal store is not available." });
+    }
+    try {
+      const network = req.body?.network ?? req.query?.network ?? req.get("x-kitewell-network") ?? NETWORK;
+      res.json(multisigProposals.challenge(req.body?.account, network));
+    } catch (error) {
+      multisigError(res, error);
+    }
+  });
+
+  app.post("/api/multisig/auth/session", (req, res) => {
+    if (!multisigProposals) {
+      return res.status(503).json({ error: "Multisig proposal store is not available." });
+    }
+    try {
+      res.json(multisigProposals.openSession(req.body?.id, req.body?.xdr));
+    } catch (error) {
+      multisigError(res, error);
+    }
+  });
+
+  app.get("/api/multisig/proposals", async (req, res) => {
+    if (!multisigProposals) {
+      return res.status(503).json({ error: "Multisig proposal store is not available." });
+    }
+    try {
+      const session = multisigAuthorization(req);
+      res.json(await multisigProposals.list(session));
+    } catch (error) {
+      multisigError(res, error);
+    }
+  });
+
+  app.post("/api/multisig/proposals", async (req, res) => {
+    if (!multisigProposals) {
+      return res.status(503).json({ error: "Multisig proposal store is not available." });
+    }
+    try {
+      const session = multisigAuthorization(req);
+      if (req.body?.network != null && req.body.network !== session.network) {
+        return res.status(400).json({ error: "Proposal network must match the authenticated session." });
+      }
+      const proposal = await multisigProposals.create({
+        ...session,
+        xdr: req.body?.xdr,
+        description: req.body?.description,
+      });
+      res.status(201).json(proposal);
+    } catch (error) {
+      multisigError(res, error);
+    }
+  });
+
+  app.get("/api/multisig/proposals/:id", async (req, res) => {
+    if (!multisigProposals) {
+      return res.status(503).json({ error: "Multisig proposal store is not available." });
+    }
+    try {
+      const proposal = await multisigProposals.get({
+        ...multisigAuthorization(req),
+        id: req.params.id,
+      });
+      if (!proposal) return res.status(404).json({ error: "Proposal not found." });
+      res.json(proposal);
+    } catch (error) {
+      multisigError(res, error);
+    }
+  });
+
+  app.delete("/api/multisig/proposals/:id", async (req, res) => {
+    if (!multisigProposals) {
+      return res.status(503).json({ error: "Multisig proposal store is not available." });
+    }
+    try {
+      const removed = await multisigProposals.remove({
+        ...multisigAuthorization(req),
+        id: req.params.id,
+      });
+      if (!removed) return res.status(404).json({ error: "Proposal not found." });
+      res.status(204).end();
+    } catch (error) {
+      multisigError(res, error);
+    }
+  });
+
+  app.post("/api/multisig/proposals/:id/signatures", async (req, res) => {
+    if (!multisigProposals) {
+      return res.status(503).json({ error: "Multisig proposal store is not available." });
+    }
+    try {
+      const proposal = await multisigProposals.addSignatures({
+        ...multisigAuthorization(req),
+        id: req.params.id,
+        xdr: req.body?.xdr,
+        signature: req.body?.signature,
+      });
+      if (!proposal) return res.status(404).json({ error: "Proposal not found." });
+      res.json(proposal);
+    } catch (error) {
+      multisigError(res, error);
+    }
+  });
+
+  app.post("/api/multisig/proposals/:id/submit", async (req, res) => {
+    if (!multisigProposals) {
+      return res.status(503).json({ error: "Multisig proposal store is not available." });
+    }
+    try {
+      const proposal = await multisigProposals.submit({
+        ...multisigAuthorization(req),
+        id: req.params.id,
+      });
+      if (!proposal) return res.status(404).json({ error: "Proposal not found." });
+      res.json(proposal);
+    } catch (error) {
+      multisigError(res, error);
     }
   });
 
