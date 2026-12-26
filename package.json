@@ -30,11 +30,6 @@
     "@vitest/coverage-v8": "4.1.11"
   },
   "overrides": {
-    "axios": "^1.23.0",
-    "@stellar/stellar-sdk": {
-      ".": "^16.4.1",
-      "axios": "^1.23.0"
-    },
-    "es-toolkit": "^1.54.0"
+    "axios": "^1.23.0"
   }
 }
