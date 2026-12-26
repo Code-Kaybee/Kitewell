@@ -80,23 +80,23 @@ describe("Albedo adapter", () => {
 
 describe("xBull adapter", () => {
   it("signs with the selected passphrase and closes the bridge", async () => {
-    const xBullSDK = {
-      getAddress: vi.fn(async () => ({ address })),
-      signTransaction: vi.fn(async ({ xdr }) => ({ signedTxXdr: signFor(xdr) })),
+    const bridge = {
+      connect: async () => address,
+      sign: vi.fn(async ({ xdr }) => signFor(xdr)),
+      closeConnections: vi.fn(),
     };
-    const adapter = createXbullAdapter({ window: { xBullSDK } });
+    const adapter = createXbullAdapter({ load: async () => () => bridge, window: openedWindow() });
     await adapter.connect();
     await adapter.signTransaction(unsigned(), options);
 
-    expect(xBullSDK.signTransaction).toHaveBeenCalledWith(expect.objectContaining({
-      opts: { address, networkPassphrase: Networks.TESTNET },
-    }));
+    expect(bridge.sign).toHaveBeenCalledWith(expect.objectContaining({ publicKey: address, network: Networks.TESTNET }));
+    expect(bridge.closeConnections).toHaveBeenCalledTimes(2);
   });
 
-  it("reports when the browser extension is missing", async () => {
-    const adapter = createXbullAdapter({ window: {} });
-    expect(await adapter.isAvailable()).toBe(false);
-    await expect(adapter.connect()).rejects.toMatchObject({ code: WALLET_ERROR.NOT_INSTALLED });
+  it("treats an unopened bridge window as a blocked pop-up", async () => {
+    const bridge = { connect: async () => { throw new Error("xBull Wallet is not open, we can't connect with it"); } };
+    const adapter = createXbullAdapter({ load: async () => () => bridge, window: openedWindow() });
+    await expect(adapter.connect()).rejects.toMatchObject({ code: "WALLET_POPUP_BLOCKED" });
   });
 });
 

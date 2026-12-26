@@ -30,7 +30,8 @@ export const WALLETS = Object.freeze([
   {
     id: "xbull",
     name: "xBull",
-    kind: "Browser extension",
+    kind: "Extension or web app, opens a window",
+    popup: true,
     load: async () => (await import("./xbullAdapter.js")).createXbullAdapter(),
   },
   {
