@@ -146,6 +146,7 @@ export const NETWORK_SETTING_KEYS = Object.freeze({
   sendForm: "kitewell.lastSend",
   orderBook: "kitewell.orderBookPair",
   hideZeroAssets: "kitewell.hideZeroCreditAssets",
+  hideLookalikeRows: "kitewell.hideLookalikeRows",
 });
 
 function storageOrNull(storage) {

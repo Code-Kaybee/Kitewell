@@ -184,7 +184,7 @@ test("GET /api/account/:address rejects an invalid public key without calling Ho
   const { status, body } = await get(`/api/account/${INVALID_ADDRESS}`);
 
   assert.equal(status, 400);
-  assert.equal(body.error, "Invalid Stellar public key");
+  assert.deepEqual(body.error, { code: "invalid_address", message: "Invalid Stellar public key" });
   assert.deepEqual(stub.calls.loadAccount, []);
 });
 
@@ -368,7 +368,7 @@ test("GET /api/payments/:address rejects an invalid public key", async (t) => {
   const { status, body } = await get(`/api/payments/${INVALID_ADDRESS}`);
 
   assert.equal(status, 400);
-  assert.equal(body.error, "Invalid Stellar public key");
+  assert.deepEqual(body.error, { code: "invalid_address", message: "Invalid Stellar public key" });
   assert.equal(stub.calls.payments.forAccount, null);
 });
 
@@ -473,7 +473,7 @@ test("GET /api/payments/:address filters out non-payment records", async (t) => 
   ]);
 });
 
-test("GET /api/payments/:address forwards a limit and caps it at 50", async (t) => {
+test("GET /api/payments/:address forwards a valid limit, defaults to 15 and rejects a limit over 50", async (t) => {
   const withLimit = await boot(t, { horizon: stubHorizon() });
   await withLimit.get(`/api/payments/${VALID_ADDRESS}?limit=5`);
   assert.equal(withLimit.stub.calls.payments.limit, 5);
@@ -482,9 +482,11 @@ test("GET /api/payments/:address forwards a limit and caps it at 50", async (t) 
   await withoutLimit.get(`/api/payments/${VALID_ADDRESS}`);
   assert.equal(withoutLimit.stub.calls.payments.limit, 15);
 
-  const capped = await boot(t, { horizon: stubHorizon() });
-  await capped.get(`/api/payments/${VALID_ADDRESS}?limit=999`);
-  assert.equal(capped.stub.calls.payments.limit, 50);
+  const tooLarge = await boot(t, { horizon: stubHorizon() });
+  const { status, body } = await tooLarge.get(`/api/payments/${VALID_ADDRESS}?limit=999`);
+  assert.equal(status, 400);
+  assert.equal(body.error.code, "limit_out_of_range");
+  assert.equal(tooLarge.stub.calls.payments.limit, null, "an over-limit value never reaches Horizon");
 });
 
 test("GET /api/payments/:address returns 502 when Horizon fails", async (t) => {

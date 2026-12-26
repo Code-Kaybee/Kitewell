@@ -10,16 +10,31 @@ Thanks for helping grow Kitewell. This monorepo has three contribution surfaces:
 
 ## Local setup
 
+One command checks Node 22.13+, Rust, the `wasm32v1-none` target and Stellar CLI
+25.2+, creates `backend/.env` and `frontend/.env` from the examples without
+overwriting existing files, and installs nothing secretly:
+
 ```bash
+bash scripts/dev-bootstrap.sh
 npm install
 npm run dev:backend   # :8787
 npm run dev:frontend  # :5173
 ```
 
-Contract tests:
+To also build the Wasm, create a funded Testnet identity, deploy the registry,
+run `init(admin)` and write `KITEWELL_CONTRACT_ID` into `backend/.env`, use
+`bash scripts/dev-bootstrap.sh --deploy`. Add `--dry-run` to print the actions
+without changes. The script needs bash (Linux, macOS, Windows Git Bash/WSL).
+
+Manual fallback: copy `backend/.env.example` to `backend/.env` and
+`frontend/.env.example` to `frontend/.env`, then run `npm install` and the two
+dev commands. For a manual contract deploy, follow
+[contracts/README.md](./contracts/README.md).
+
+Contract tests (same workspace command CI runs):
 
 ```bash
-cargo test --manifest-path contracts/kitewell/Cargo.toml
+cargo test --manifest-path contracts/Cargo.toml --workspace --locked
 ```
 
 ## Frontend flow tests

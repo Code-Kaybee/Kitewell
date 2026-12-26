@@ -14,7 +14,7 @@ export function createSorobanRpcClient({ rpcUrl, passphrase, server } = {}) {
     )
       .addOperation(contract.call(method, ...args.map((arg) => {
         if (typeof arg === "number") return StellarSdk.nativeToScVal(arg, { type: "u32" });
-        if (StellarSdk.StrKey.isValidEd25519PublicKey(arg)) {
+        if (StellarSdk.StrKey.isValidEd25519PublicKey(arg) || StellarSdk.StrKey.isValidContract(arg)) {
           return StellarSdk.nativeToScVal(arg, { type: "address" });
         }
         throw new Error("Invalid contract read argument");
@@ -34,6 +34,8 @@ export function createSorobanRpcClient({ rpcUrl, passphrase, server } = {}) {
     getLedgerEntries: (...keys) => rpc.getLedgerEntries(...keys),
     getLatestLedger: () => rpc.getLatestLedger(),
     getEvents: (request) => rpc.getEvents(request),
+    sendTransaction: (transaction) => rpc.sendTransaction(transaction),
+    getTransaction: (hash) => rpc.getTransaction(hash),
   };
 }
 

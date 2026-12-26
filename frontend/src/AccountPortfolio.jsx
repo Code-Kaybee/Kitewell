@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { fetchAccountsViaApi, fetchAccountsViaHorizon } from "./api";
+import { capabilities } from "./capabilities";
 import { persistentStore } from "./persistentStore";
 
 const REFRESH_INTERVAL_MS = 30_000;
@@ -57,9 +58,18 @@ export default function AccountPortfolio({ networkId, network }) {
     setError("");
     try {
       const addresses = accounts.map((item) => item.address);
-      const next = networkId === "CUSTOM"
-        ? await fetchAccountsViaHorizon(addresses, network?.horizonUrl, { signal })
-        : await fetchAccountsViaApi(addresses, networkId, { signal });
+      let next;
+      if (capabilities.can("account", { networkId })) {
+        try {
+          next = await fetchAccountsViaApi(addresses, networkId, { signal });
+        } catch (readError) {
+          if (readError?.name === "AbortError") throw readError;
+          capabilities.recordFailure(readError);
+          next = await fetchAccountsViaHorizon(addresses, network?.horizonUrl, { signal });
+        }
+      } else {
+        next = await fetchAccountsViaHorizon(addresses, network?.horizonUrl, { signal });
+      }
       setResults(next);
     } catch (refreshError) {
       if (refreshError.name !== "AbortError") {

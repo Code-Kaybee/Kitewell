@@ -2,7 +2,7 @@
   "name": "kitewell",
   "private": true,
   "version": "0.1.0",
-  "description": "Kitewell monorepo \u2014 frontend, backend, and Soroban contracts for Stellar Testnet",
+  "description": "Kitewell monorepo — frontend, backend, and Soroban contracts for Stellar Testnet",
   "workspaces": [
     "frontend",
     "backend"
@@ -19,6 +19,8 @@
     "test": "npm run test -w frontend",
     "build:contracts": "stellar contract build --manifest-path contracts/Cargo.toml --locked",
     "test:contracts": "cargo test --manifest-path contracts/Cargo.toml --workspace --locked",
+    "bundle:report": "npm run bundle:report -w frontend",
+    "build:report": "npm run build:report -w frontend",
     "coverage:baseline": "node scripts/coverage-ratchet.mjs baseline coverage/baseline.json frontend/coverage/coverage-summary.json backend/coverage/coverage-summary.json coverage/contracts.json"
   },
   "engines": {

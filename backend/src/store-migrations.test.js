@@ -13,8 +13,8 @@ test("migrations apply in version order on an empty store", async () => {
     const result = await migrate(store);
     assert.equal(result.from, 0);
     assert.equal(result.to, CURRENT_SCHEMA_VERSION);
-    assert.deepEqual(result.applied, [1]);
-    assert.equal(store.get(SCHEMA_VERSION_KEY), 1);
+    assert.deepEqual(result.applied, [1, 2]);
+    assert.equal(store.get(SCHEMA_VERSION_KEY), CURRENT_SCHEMA_VERSION);
     assert.deepEqual(store.get("meta:schema_applied_at"), { created: true });
   } finally {
     await store.close();
@@ -39,13 +39,13 @@ test("a failed migration leaves the previous version intact", async () => {
   try {
     await migrate(store);
     const failing = [
-      {
-        version: 1,
-        name: "metadata",
+      ...Array.from({ length: CURRENT_SCHEMA_VERSION }, (_, index) => ({
+        version: index + 1,
+        name: `existing-${index + 1}`,
         async up() {},
-      },
+      })),
       {
-        version: 2,
+        version: CURRENT_SCHEMA_VERSION + 1,
         name: "boom",
         async up(tx) {
           tx.put("feature:partial", true);
@@ -55,7 +55,7 @@ test("a failed migration leaves the previous version intact", async () => {
     ];
 
     await assert.rejects(() => migrate(store, { migrations: failing }), /exploded/);
-    assert.equal(readVersion(store), 1);
+    assert.equal(readVersion(store), CURRENT_SCHEMA_VERSION);
     assert.equal(store.get("feature:partial"), undefined);
   } finally {
     await store.close();

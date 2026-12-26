@@ -1,0 +1,15 @@
+.git
+.github
+node_modules
+**/node_modules
+**/dist
+**/dist-ssr
+**/coverage
+**/*.test.js
+**/*.test.jsx
+backend/data
+backend/.env
+frontend/.env
+screenshots
+contracts/target
+docs

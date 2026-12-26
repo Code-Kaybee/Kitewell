@@ -80,8 +80,11 @@ describe("sequence loading", () => {
 
     await sendPaymentWithFreighter(mockPublicKey, mockDestination, "10");
 
-    // Should have called loadAccount to get fresh sequence
+    // Should have called loadAccount to get fresh sequence for source account
     expect(horizonServerMock.loadAccount).toHaveBeenCalledWith(mockPublicKey);
-    expect(horizonServerMock.loadAccount).toHaveBeenCalledTimes(1);
+    const sourceLoads = horizonServerMock.loadAccount.mock.calls.filter(
+      ([accountId]) => accountId === mockPublicKey
+    );
+    expect(sourceLoads).toHaveLength(1);
   });
 });

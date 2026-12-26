@@ -98,3 +98,22 @@ presentation }`. The returned data deliberately contains no token.
 
 `frontend/src/sep10-web-auth-*.test.js` (endpoint, request URL, fetch, inspect,
 signatures, JWT, flow, presentation). Run with `npm test -w frontend`.
+
+## Signing in to the Kitewell backend
+
+`frontend/src/backendAuth.js` runs the same flow against the backend's SEP-10
+routes (`GET /api/auth`, `POST /api/auth`) using `inspectChallenge`,
+`signChallengeEnvelope`, `verifyChallengeSignatures` and `readJwtClaims`:
+
+- `signInToBackend({ account, networkId, networkPassphrase, sign, apiBase, fetchFn, nowMs })`
+  fetches the challenge, inspects it before signing, asks the wallet to sign,
+  verifies both signatures, posts the signed challenge and returns
+  `{ challenge, session }` (subject, network, issued/expiry times, token id).
+  The token itself is never returned; it lives in memory only through
+  `backendSessionStore.js`.
+- `signOutFromBackend()` revokes the token at `POST /api/auth/revoke` (best
+  effort) and always clears the in-memory session.
+
+Backend API calls attach `Authorization: Bearer <token>` while signed in. The
+Lab's "Sign in to the backend" action clears the session on wallet disconnect,
+account change and network change.

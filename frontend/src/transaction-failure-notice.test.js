@@ -94,3 +94,35 @@ describe("TransactionFailureNotice", () => {
     expect(markup).toContain("tx_insufficient_fee");
   });
 });
+
+describe("TransactionFailureNotice network health link", () => {
+  it("links a stale-sequence failure to the network health panel", () => {
+    const markup = renderToStaticMarkup(
+      createElement(TransactionFailureNotice, {
+        failure: {
+          operations: [{ index: 0, code: "op_bad_seq", explanation: "Sequence is stale." }],
+          transactionCode: "tx_bad_seq",
+        },
+      })
+    );
+    expect(markup).toContain("Check network health");
+  });
+
+  it("links a Soroban simulation failure to the network health panel", () => {
+    const markup = renderToStaticMarkup(
+      createElement(TransactionFailureNotice, {
+        failure: { soroban: { message: "Simulation failed.", diagnostics: [] } },
+      })
+    );
+    expect(markup).toContain("Check network health");
+  });
+
+  it("does not link an unrelated failure", () => {
+    const markup = renderToStaticMarkup(
+      createElement(TransactionFailureNotice, {
+        failure: { operations: [{ index: 0, code: "op_underfunded", explanation: null }], transactionCode: "tx_failed" },
+      })
+    );
+    expect(markup).not.toContain("Check network health");
+  });
+});

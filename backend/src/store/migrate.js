@@ -1,8 +1,9 @@
 import { StoreVersionError } from "./errors.js";
 import * as migration001 from "./migrations/001_metadata.js";
+import * as migration002 from "./migrations/002_audit_log.js";
 
 /** Ordered migration modules. Append; never rewrite a published version. */
-export const MIGRATIONS = [migration001];
+export const MIGRATIONS = [migration001, migration002];
 
 export const CURRENT_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;
 

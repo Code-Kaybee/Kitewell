@@ -21,6 +21,7 @@ On-chain builder check-in for the Kitewell Testnet experience.
 | `get_min_delay()` | Current minimum delay in ledgers |
 | `has_role(address, role)` | Whether an address holds a role |
 | `list_role_members(role, start, limit)` | Page addresses that hold a role |
+| `interface_version()` | Interface revision (`u32`), matching the Wasm `interface_version` metadata entry |
 | `lab_name()` | Returns `"Kitewell"` |
 | `builder_count()` | Number of unique registered builders |
 | `register(caller, name)` | Auth-gated check-in; stores nickname |
@@ -131,6 +132,85 @@ exactly, including that a rejected call publishes nothing. Note that
 invocation, which is why each assertion is taken right after the call it
 describes.
 
+## Contract metadata
+
+Every workspace crate writes SEP-46 entries into the `contractmetav0` Wasm
+custom section with `contractmeta!`:
+
+| Key | Value |
+|-----|-------|
+| `name` | Human name of the contract |
+| `desc` | Short description |
+| `source_repo` | Source repository URL |
+| `version` | Crate version from `CARGO_PKG_VERSION` |
+| `interface_version` | Integer interface revision (string form) |
+| `commit` | Build commit, only when `KITEWELL_BUILD_COMMIT` (or `GIT_COMMIT`, `BUILD_COMMIT`) is set at build time |
+
+The registry exposes `interface_version() -> u32`, which returns the same
+constant as its `interface_version` metadata entry. A unit test asserts that
+the two values match. The build commit entry is absent in local builds unless
+`KITEWELL_BUILD_COMMIT` is set. Metadata is not signed or attested, and it does
+not make builds reproducible.
+
+### Interface version policy
+
+Increase `interface_version` when a change breaks an existing caller or
+indexer:
+
+- a public function is removed or renamed;
+- a function argument or return type changes;
+- an error code or stored enum changes meaning or shape;
+- an event's topics or data layout changes.
+
+Do not change `interface_version` for compatible or additive changes:
+
+- a new function or a new read-only entry point;
+- a new event kind;
+- documentation, comments, or refactoring that keeps the interface;
+- bug fixes that keep signatures and event shapes;
+- metadata entries other than `interface_version`.
+
+Build with a commit stamp when available (local builds may omit it):
+
+```bash
+KITEWELL_BUILD_COMMIT=$(git rev-parse HEAD) \
+  stellar contract build --manifest-path contracts/kitewell/Cargo.toml
+```
+
+Read the metadata back from a built Wasm:
+
+```bash
+stellar contract info meta --wasm contracts/target/wasm32v1-none/release/kitewell.wasm
+```
+
+The Lab tab fetches the deployed code entry through Soroban RPC, decodes the
+metadata, and warns when `interface_version` differs from the version the
+frontend expects. A contract deployed before this change has no custom
+entries and shows "No metadata".
+
+## Contract accounts (C addresses)
+
+The registry takes any `Address` as `caller`, so a contract account registers,
+renames and unregisters like a keypair account. `require_auth` makes the host
+call that account's `__check_auth`, and the builder is stored under its C
+address. Events and `get_builder` carry the C address too.
+
+`passkey_account` is a test-only account contract that accepts one WebAuthn
+(secp256r1) signature. It has no recovery or spending policy, ignores what is
+being authorised and does not check the relying party. Do not keep value in it.
+`kitewell/tests/passkey_account.rs` drives the registry through it with real
+authorization entries.
+
+The Lab's "Passkey account" panel uses a copy installed on Testnet
+(`46dc7403a6c74c0d053be466e459731aa939fe14967d1504ab701a63ce797aef`). After a
+Testnet reset, install it again and set `VITE_PASSKEY_ACCOUNT_WASM_HASH`:
+
+```bash
+stellar contract build --manifest-path contracts/Cargo.toml --package passkey-account
+stellar contract upload --network testnet --source <identity> \
+  --wasm contracts/target/wasm32v1-none/release/passkey_account.wasm
+```
+
 ## Build
 
 Requires Rust. Unit tests:
@@ -149,7 +229,11 @@ stellar contract build --manifest-path contracts/kitewell/Cargo.toml
 
 ## Deploy (Testnet)
 
-With the [Stellar CLI](https://developers.stellar.org/docs/tools/cli):
+Quick path: `bash scripts/dev-bootstrap.sh --deploy` builds the Wasm, creates a
+funded Testnet identity, deploys the registry, runs `init(admin)` and writes
+`KITEWELL_CONTRACT_ID` into `backend/.env`. Use `--dry-run` to preview it.
+
+Manual path with the [Stellar CLI](https://developers.stellar.org/docs/tools/cli):
 
 ```bash
 stellar contract deploy \
@@ -233,3 +317,27 @@ limits. Run `npm run build:contracts` to build all Wasm artifacts.
 The registry's one-time `init` call requires the configured admin's
 authorization. Sign initialization with that account when deploying a new
 instance.
+
+## Verify a tagged release
+
+Download `SHA256SUMS`, `release-manifest-<tag>.json`, and the artifacts from
+the GitHub release. Verify the downloaded files first:
+
+```bash
+sha256sum --check SHA256SUMS
+```
+
+Compare each file's `size` and `sha256` in the manifest with the downloaded
+file. The manifest records the release tag, source commit, Rust toolchain, and
+each artifact's name, kind, size, and SHA-256 digest. To verify GitHub's build
+provenance for every release asset, install GitHub CLI and run:
+
+```bash
+gh attestation verify kitewell.wasm --repo Kitewell-lab/Kitewell
+gh attestation verify kitewell-site-v<tag>.tar.gz --repo Kitewell-lab/Kitewell
+gh attestation verify kitewell-backend-v<tag>.tar.gz --repo Kitewell-lab/Kitewell
+```
+
+Repeat the attestation command for each downloaded Wasm file. Only deploy a
+Wasm after its checksum matches the manifest and its attestation verifies
+against this repository.

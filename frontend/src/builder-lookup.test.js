@@ -25,6 +25,11 @@ describe("normalizeBuilderAddress", () => {
     expect(normalizeBuilderAddress(`  ${REGISTERED}  `)).toBe(REGISTERED);
   });
 
+  it("accepts a contract account's C… address", () => {
+    const contract = "CAVBHYLI2EWICEZLMDDO5YYRSGDXFFHMDODMRXOXNGI2W7GDD4FIXJYZ";
+    expect(normalizeBuilderAddress(contract)).toBe(contract);
+  });
+
   it("rejects anything that is not a Stellar public key before the call", () => {
     expect(() => normalizeBuilderAddress("")).toThrow(/public key/);
     expect(() => normalizeBuilderAddress("CAAAA")).toThrow(/public key/);
