@@ -21,6 +21,8 @@ import {
   sorobanSimulateError,
 } from "./sorobanErrorDecode";
 import { rememberSignedSubmission } from "./inflightStore";
+import { submitTransactionViaBackend } from "./api";
+import { isBackendSubmitEnabled } from "./submitModeSetting";
 
 /**
  * Generated client for `contracts/kitewell`.
@@ -175,6 +177,7 @@ export function createKitewellClient({
   networkPassphrase,
   rpcUrl,
   server,
+  networkId = null,
   feeOverride = null,
   feeControls = {},
   maxLedgerDrift = 5,
@@ -508,9 +511,26 @@ export function createKitewellClient({
         networkPassphrase,
       });
 
-      let sendResult;
+      let sendResult = null;
       try {
-        sendResult = await rpc.sendTransaction(signed);
+        if (isBackendSubmitEnabled() && networkId) {
+          try {
+            const record = await submitTransactionViaBackend(signed.toXDR(), networkId);
+            if (record.state === "failed") {
+              throw new Error(
+                `Contract invoke rejected by the network. Tx hash: ${record.hash}`
+              );
+            }
+            sendResult = {
+              hash: record.hash,
+              status: record.state === "success" ? "SUCCESS" : "PENDING",
+            };
+          } catch (error) {
+            if (!error?.backendUnreachable) throw error;
+            sendResult = null;
+          }
+        }
+        if (!sendResult) sendResult = await rpc.sendTransaction(signed);
       } catch (error) {
         if (preparedSequence) consumedSequences.add(preparedSequence);
         if (attempt === 0 && isInsufficientResourceError(error)) {

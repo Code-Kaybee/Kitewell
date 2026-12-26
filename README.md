@@ -138,6 +138,14 @@ with secrets redacted with `node backend/src/index.js --print-config`.
 | `SPONSOR_SUBJECT_STROOPS` | `500000` | No | Sponsored stroops allowed per subject per period |
 | `SPONSOR_GLOBAL_COUNT` | `100` | No | Sponsored transactions allowed globally per period |
 | `SPONSOR_GLOBAL_STROOPS` | `10000000` | No | Sponsored stroops allowed globally per period |
+| `AUTH_ENABLED` | `(unset)` | No | Set to `true` to require SEP-10 auth secrets, or `false` to disable authentication |
+| `AUTH_SERVER_SEED` | `(unset)` | No | Server signing seed for SEP-10 challenges; never commit it |
+| `AUTH_TOKEN_SECRET` | `(unset)` | No | HMAC secret for issued bearer tokens, at least 32 characters; never commit it |
+| `AUTH_HOME_DOMAIN` | `kitewell.local` | No | Home domain named in SEP-10 challenges |
+| `AUTH_CHALLENGE_TTL_SEC` | `300` | No | Seconds a SEP-10 challenge stays valid |
+| `AUTH_TOKEN_TTL_SEC` | `900` | No | Seconds an issued bearer token stays valid |
+| `AUDIT_OPERATORS` | `(unset)` | No | Comma-separated accounts allowed to read the audit log |
+| `AUDIT_RETENTION` | `10000` | No | Audit entries kept before pruning |
 
 ## Frontend configuration
 

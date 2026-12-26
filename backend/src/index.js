@@ -3,6 +3,7 @@ import { createApp } from "./app.js";
 import { loadConfig, loadConfigOrThrow, configToEnv, printableConfig } from "./config.js";
 import { openAndMigrate } from "./store/index.js";
 import { startIndexerFromEnv } from "./indexer.js";
+import { pruneAuditLog, verifyStoredAuditChain } from "./auditLog.js";
 
 if (process.argv.includes("--print-config")) {
   const { config, problems } = loadConfig(process.env);
@@ -47,6 +48,28 @@ try {
   await store.close();
   process.exit(1);
 }
+
+// Retention pruning keeps a checkpoint so the remaining audit chain verifies.
+try {
+  const retention = Number(process.env.AUDIT_RETENTION) || app.locals.auditRetention;
+  const pruned = await pruneAuditLog(store, { retain: retention });
+  if (pruned.removed > 0) {
+    console.log(`Audit log: pruned ${pruned.removed} entries (retain ${retention})`);
+  }
+  const auditCheck = await verifyStoredAuditChain(store, { recent: 100 });
+  if (!auditCheck.ok) {
+    console.error(
+      `Audit log verification failed at sequence ${auditCheck.brokenAt}: ${auditCheck.reason}`,
+    );
+  } else {
+    console.log(`Audit log: verified ${auditCheck.checked} recent entr${auditCheck.checked === 1 ? "y" : "ies"}`);
+  }
+} catch (err) {
+  console.error(`Kitewell backend cannot start: ${err.message}`);
+  app.locals.closeBackground?.();
+  await store.close();
+  process.exit(1);
+}
 const rpc = new StellarSdk.rpc.Server(network.sorobanRpcUrl);
 const indexer = startIndexerFromEnv({
   store,
@@ -75,6 +98,7 @@ async function shutdown(signal) {
   console.log(`Kitewell backend shutting down on ${signal}`);
   if (indexer) await indexer.stop();
   app.locals.closeStreams();
+  app.locals.closeBackground?.();
   app.locals.closeMultisigProposals();
   await new Promise((resolve) => server.close(resolve));
   await store.close();

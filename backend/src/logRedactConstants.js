@@ -20,4 +20,10 @@ export const DEFAULT_SENSITIVE_FIELDS = Object.freeze([
   "seed",
   "sponsorSeed",
   "privateKey",
+  "authServerSeed",
+  "sep10ServerSeed",
+  "authTokenSecret",
+  "tokenSecret",
+  "jwtSecret",
+  "hmacSecret",
 ]);

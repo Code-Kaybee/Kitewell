@@ -555,3 +555,254 @@ total, 100 upstream account/type streams, and 64 KiB of queued output per
 client. Forwarded IP headers do not change the peer address used for limits.
 After the last subscriber leaves, an upstream closes after 5 seconds. An
 upstream error triggers reconnects with backoff and a `reconnecting` message.
+
+---
+
+## Authentication (SEP-10)
+
+Authentication is optional and controlled by environment variables (see
+`backend/.env.example`). When it is not configured, the `/api/auth` routes
+answer `503` with `{ "error": { "code": "AUTH_NOT_CONFIGURED", "message": "..." } }`.
+`AUTH_SERVER_SEED`, `AUTH_TOKEN_SECRET`, `AUTH_HOME_DOMAIN`,
+`AUTH_CHALLENGE_TTL_SEC` (default 300) and `AUTH_TOKEN_TTL_SEC` (default 900)
+configure the service. Secrets are covered by the log redaction list.
+
+### `GET /api/auth?account=G…&network=TESTNET`
+
+Returns a SEP-10 challenge transaction for the requested network
+(`TESTNET|FUTURENET`, default `TESTNET`).
+
+```json
+{
+  "challenge": "AAAAAgAAA…",
+  "network": "TESTNET",
+  "passphrase": "Test SDF Network ; September 2015",
+  "serverAccount": "GSERVER…",
+  "homeDomain": "kitewell.local",
+  "expiresAt": "2026-12-25T12:30:00.000Z"
+}
+```
+
+The transaction has sequence `0`, is sourced by the server signing account,
+carries a bounded time window, a random nonce in a `manageData` operation named
+`<homeDomain> auth` with the client account as its source, and a second
+`manageData` operation named `web_auth_domain`. The server signs the challenge
+and stores the nonce hash in the persistence layer until expiry.
+
+### `POST /api/auth`
+
+Body: `{ "transaction": "signed challenge XDR", "network": "TESTNET" }`.
+
+The server checks that the transaction is unchanged (same hash as the stored
+challenge), the server signature is present, the time bounds are current, and
+client signatures satisfy the account's signers and medium threshold. A new
+account that Horizon answers `404` for is verified against its master key
+(weight 1, threshold 1). A used challenge is consumed atomically and cannot be
+redeemed twice.
+
+Success returns a compact HMAC-SHA256 token (claims: `sub`, `network`, `iat`,
+`exp`, `jti`):
+
+```json
+{
+  "token": "eyJ…",
+  "subject": "GCLIENT…",
+  "network": "TESTNET",
+  "issuedAt": "2026-12-25T12:25:00.000Z",
+  "expiresAt": "2026-12-25T12:40:00.000Z",
+  "tokenId": "…",
+  "serverAccount": "GSERVER…",
+  "homeDomain": "kitewell.local"
+}
+```
+
+Send the token as `Authorization: Bearer <token>` on routes that require it.
+The middleware attaches `req.subject` and `req.auth`; tokens can be revoked
+until they expire.
+
+### `POST /api/auth/revoke`
+
+Requires `Authorization: Bearer <token>`. Revokes the presented token id until
+its expiry and returns `{ "tokenId": "…", "revoked": true, "expiresAt": "…" }`.
+Later requests with the revoked token answer `401` with code `TOKEN_REVOKED`.
+
+Auth errors use the unified shape, for example:
+`AUTH_CHALLENGE_UNKNOWN`, `AUTH_CHALLENGE_EXPIRED`, `AUTH_THRESHOLD_NOT_MET`,
+`TOKEN_EXPIRED`, `TOKEN_REVOKED`, `UNAUTHORIZED`.
+
+The Lab's "Sign in to the backend" action runs this flow with the existing
+`sep10WebAuth.js` helpers, keeps the token in memory only, attaches it to
+backend requests, and clears it on disconnect, account change and network
+change.
+
+---
+
+## Transactions
+
+### `POST /api/transactions`
+
+Submit a signed envelope. Body: `{ "envelopeXdr": "base64 XDR", "network": "TESTNET" }`.
+An optional `Idempotency-Key` header (max 256 characters) is bound to the
+transaction hash.
+
+Validation happens before any upstream call:
+
+- envelope base64 size at most `100000` bytes (`413 ENVELOPE_TOO_LARGE`);
+- envelope parses under the named network's passphrase (`400 INVALID_XDR`);
+- unsigned envelopes are rejected (`400 UNSIGNED_ENVELOPE`);
+- signatures that verify only under another network return
+  `400 NETWORK_MISMATCH`;
+- envelopes whose time bounds have already passed return
+  `400 TRANSACTION_EXPIRED`.
+
+The transaction hash is the idempotency identity. A second POST of the same
+envelope returns the stored record without a second upstream submission. An
+`Idempotency-Key` reused with a different envelope returns `409
+IDEMPOTENCY_CONFLICT`. Concurrent POSTs of the same hash share one upstream
+submission.
+
+The record (hash, innerHash, network, kind `classic|soroban`, state,
+resultCodes, ledger, closeTime, feeCharged, soroban details, maxTime, createdAt,
+updatedAt, attempts, errorCode, errorMessage) is written before the upstream
+call and updated after it. Classic envelopes go to Horizon; Soroban envelopes
+(operations `invokeHostFunction`, `extendFootprintTtl`, `restoreFootprint`) go
+to Soroban RPC.
+
+Responses:
+
+| Status | When |
+|--------|------|
+| `200` | Known final state (`success`, `failed`, `expired`) |
+| `202` | `pending`: upstream outcome was ambiguous (timeout, 5xx, RPC `PENDING` / `DUPLICATE` / `TRY_AGAIN_LATER`) |
+| `400` | Rejected with the unified error shape; Horizon result codes are preserved in `error.resultCodes` |
+| `409` | Idempotency-Key conflict |
+
+Ambiguous outcomes leave the record `pending`; a background reconciler resolves
+them by hash lookup until the transaction is applied, fails, or its time bounds
+pass. Pending records survive a server restart and are reconciled by the next
+process. A `tx_bad_seq` rejection is checked by hash first so a transaction
+that actually succeeded earlier resolves as `success`.
+
+The Lab has a "Transaction submission" setting (direct by default; backend
+opt-in). When enabled, it submits through this route and falls back to direct
+submission only when the backend is unreachable before the request was
+accepted. Any HTTP rejection from the backend does not fall back.
+
+### `GET /api/transactions/:hash?network=TESTNET&wait=<seconds>`
+
+Returns one normalised status:
+
+```json
+{
+  "hash": "0123…",
+  "network": "TESTNET",
+  "kind": "classic",
+  "status": "success",
+  "ledger": 123456,
+  "closeTime": "2026-12-25T12:25:01.000Z",
+  "feeCharged": "100",
+  "resultCodes": { "transaction": "tx_success", "operations": [] },
+  "soroban": null,
+  "sources": ["store", "horizon"]
+}
+```
+
+Status values: `pending`, `success`, `failed`, `expired`, `unknown`. For
+Soroban transactions, `soroban` carries `returnValue` and a
+`diagnosticSummary`. `sources` names which answerers contributed (`store`,
+`rpc`, `horizon`).
+
+Source precedence: the stored submission record is consulted first; a stored
+final state wins. Then the route consults RPC and Horizon as appropriate and
+merges them with this precedence: RPC final wins for Soroban envelopes, Horizon
+final wins for classic envelopes, and `NOT_FOUND` from one source never
+overrides a final state from the other. An open-ended or still unknown
+transaction without a stored record reports `unknown`; a stored pending record
+reports `pending` until upstream resolves it or its max time passes
+(`expired`).
+
+`?wait=<seconds>` long-polls until the status leaves `pending` (or `unknown`)
+or the wait elapses, bounded to 30 seconds. Simultaneous waits for one hash
+share a single upstream poller. Final states are cached; `pending` and
+`unknown` are not.
+
+Validation errors use the unified shape: `INVALID_TRANSACTION_HASH`,
+`INVALID_WAIT`, `UNSUPPORTED_NETWORK`.
+
+`frontend/src/txStatusWatch.js` uses this loader (long-polling) with a fallback
+to its direct Horizon loader when the backend is unreachable. The transaction
+hash lookup panel uses the route and shows which sources answered.
+
+---
+
+## Audit log
+
+Every route that changes state or issues credentials appends an audit entry
+through `writeAuditEntryInTransaction`: `auth.challenge`, `auth.verify`,
+`auth.revoke`, `transaction.submit`, `transaction.reconcile`,
+`sponsor.session`, `sponsor.fee_bump`. When the route also changes store state,
+the audit append runs inside the same store transaction.
+
+Each entry stores sequence number, timestamp, request id, authenticated subject
+(or `anonymous`), network, action, redacted parameters, outcome, the previous
+entry's hash and its own hash. Parameters pass through `redactFields`, and
+signed envelopes / raw XDR are recorded by SHA-256 hash only. The canonical
+serialisation sorts object keys so key order cannot change a hash.
+
+The own hash is:
+
+```
+sha256(canonicalJson(fields) + "\n" + prevHash)
+```
+
+The first entry chains from the documented genesis value `0` repeated 64
+times. Writes are serialised by the store transaction queue, so concurrent
+requests cannot fork the chain. Migration `002_audit_log` initialises the chain
+metadata. `AUDIT_RETENTION` (default 10000) prunes old entries at startup; a
+checkpoint records the last removed entry so the remaining chain still
+verifies. Startup verifies the most recent 100 entries and logs the result.
+
+### `GET /api/audit?after=&limit=`
+
+Requires a valid bearer token whose subject is listed in `AUDIT_OPERATORS`.
+Unknown or signed-out callers get `401`; other signed-in accounts get `403`.
+`after` is the last sequence seen (default 0); `limit` is 1–200 (default 50).
+Returns:
+
+```json
+{
+  "entries": [
+    {
+      "seq": 1,
+      "ts": "2026-12-25T12:25:00.000Z",
+      "requestId": "…",
+      "subject": "GABC…",
+      "network": "TESTNET",
+      "action": "transaction.submit",
+      "params": { "hash": "0123…", "envelopeXdr": { "sha256": "…", "length": 512 } },
+      "outcome": "success",
+      "prevHash": "0000…",
+      "hash": "…"
+    }
+  ],
+  "after": 0,
+  "limit": 50,
+  "nextAfter": 1
+}
+```
+
+### `GET /api/audit/export`
+
+Requires an operator token. Streams newline-delimited JSON: an optional
+`{"type":"checkpoint",...}` line first, then each entry, ending with
+`{"type":"chain_head","seq":…,"hash":"…"}`.
+
+Offline verification:
+
+```
+node scripts/verify-audit-export.mjs export.ndjson
+cat export.ndjson | node scripts/verify-audit-export.mjs
+```
+
+The script verifies the checkpoint (if any), every link and the chain head, and
+exits non-zero naming the first broken sequence.

@@ -18,6 +18,23 @@ import { createMultisigProposalService } from "./multisigProposals.js";
 import { loadConfigOrThrow, configToEnv } from "./config.js";
 import { validateRouteRequest } from "./routeValidation.js";
 import { createCacheTtlMap } from "./cacheTtlMap.js";
+import { createRequestIdMiddleware } from "./requestIdMiddleware.js";
+import { formatErrorResponse } from "./errorResponseShape.js";
+import {
+  AuthError,
+  createAuthService,
+  resolveAuthConfig,
+} from "./auth.js";
+import {
+  appendAuditEntry,
+  auditSnapshotToNdjson,
+  readAuditEntries,
+  snapshotAuditLog,
+} from "./auditLog.js";
+import {
+  TransactionError,
+  createTransactionService,
+} from "./transactionService.js";
 import {
   fetchBalanceHistory,
   normalizeAsset,
@@ -69,6 +86,8 @@ export function createApp({
   sponsorFetchRoot,
   sponsorClock,
   rateLimit: rateLimitOverrides,
+  auth: authOverrides,
+  transactions: transactionOptions,
 } = {}) {
   const cfg = config ?? loadConfigOrThrow(env);
   const {
@@ -167,6 +186,61 @@ export function createApp({
   }) : null;
   app.locals.sponsorService = sponsorService;
   app.locals.store = store;
+
+  // Auth, audit and transaction records share the persistent store. When the
+  // app is created without one (existing tests, ephemeral runs) they use an
+  // isolated memory store so those routes still work.
+  const persistence = store || createMemoryStore();
+  let authConfig = resolveAuthConfig(env);
+  if (authOverrides) {
+    if (authOverrides.enabled === false) {
+      authConfig = { enabled: false };
+    } else if (authOverrides.serverSeed && authOverrides.tokenSecret) {
+      authConfig = {
+        enabled: true,
+        ...authConfig,
+        ...authOverrides,
+      };
+    } else if (authConfig.enabled) {
+      authConfig = { ...authConfig, ...authOverrides };
+    }
+  }
+  const authService = authConfig.enabled
+    ? createAuthService({
+        serverSeed: authConfig.serverSeed,
+        tokenSecret: authConfig.tokenSecret,
+        homeDomain: authConfig.homeDomain,
+        challengeTtlSec: authConfig.challengeTtlSec,
+        tokenTtlSec: authConfig.tokenTtlSec,
+        store: persistence,
+        horizonFor: serverFor,
+        now: authOverrides?.now ?? (() => Date.now()),
+      })
+    : null;
+  app.locals.authService = authService;
+
+  const auditOperators = String(env.AUDIT_OPERATORS ?? "")
+    .split(",")
+    .map((value) => value.trim())
+    .filter(Boolean);
+  const auditRetentionText = String(env.AUDIT_RETENTION ?? "").trim();
+  if (auditRetentionText && !/^\d+$/.test(auditRetentionText)) {
+    throw new Error(`Invalid AUDIT_RETENTION "${auditRetentionText}": use a whole number.`);
+  }
+  app.locals.auditOperators = auditOperators;
+  app.locals.auditRetention = auditRetentionText ? Number(auditRetentionText) : 10000;
+
+  const transactionService = createTransactionService({
+    store: persistence,
+    horizonFor: serverFor,
+    rpcFor,
+    ...(transactionOptions ?? {}),
+  });
+  app.locals.transactionService = transactionService;
+  app.locals.closeBackground = () => {
+    transactionService.close();
+    if (!store) void persistence.close();
+  };
   const multisigProposals = store
     ? createMultisigProposalService({
         store,
@@ -217,6 +291,7 @@ export function createApp({
       console.log(
         JSON.stringify({
           ts: new Date().toISOString(),
+          requestId: req.requestId ?? null,
           method: req.method,
           path: req.originalUrl,
           status: res.statusCode,
@@ -238,9 +313,36 @@ export function createApp({
   app.disable("x-powered-by");
   app.use(securityHeaders);
   app.use(cors({ origin: true }));
-  app.use(express.json());
+  app.use(express.json({ limit: "1mb" }));
+  app.use(createRequestIdMiddleware({ logger: () => {} }));
   app.use(requestLogger);
   app.use("/api", rateLimit);
+  if (authService) app.use(authService.optionalMiddleware());
+
+  async function recordAudit(req, { action, params, outcome, network, subject }) {
+    try {
+      await appendAuditEntry(persistence, {
+        requestId: req.requestId ?? req.id ?? null,
+        subject: subject ?? req.subject ?? "anonymous",
+        network: network ?? NETWORK,
+        action,
+        params,
+        outcome,
+      });
+    } catch (error) {
+      console.error("audit:", error?.message);
+    }
+  }
+
+  function sendAuthError(res, error) {
+    if (error instanceof AuthError) {
+      return res.status(error.status).json(formatErrorResponse(error.code, error.message));
+    }
+    console.error("auth:", error?.message);
+    return res
+      .status(500)
+      .json(formatErrorResponse("AUTH_ERROR", "Authentication request failed."));
+  }
 
   app.get("/health", (req, res) => {
     if (!validateRouteRequest("health", req, res)) return;
@@ -282,11 +384,27 @@ export function createApp({
     catch (error) { sponsorError(res, error); }
   });
 
-  app.post("/api/sponsor/session", (req, res) => {
+  app.post("/api/sponsor/session", async (req, res) => {
     if (!sponsorService) return res.status(503).json({ error: "Sponsor service unavailable." });
     if (!validateRouteRequest("sponsorSession", req, res)) return;
-    try { res.json(sponsorService.auth.open(req.body?.id, req.body?.xdr)); }
-    catch (error) { sponsorError(res, error); }
+    try {
+      const session = sponsorService.auth.open(req.body?.id, req.body?.xdr);
+      await recordAudit(req, {
+        action: "sponsor.session",
+        params: { id: req.body?.id, xdr: req.body?.xdr },
+        outcome: "issued",
+        subject: session.subject,
+      });
+      res.json(session);
+    }
+    catch (error) {
+      await recordAudit(req, {
+        action: "sponsor.session",
+        params: { id: req.body?.id },
+        outcome: "refused",
+      });
+      sponsorError(res, error);
+    }
   });
 
   app.post("/api/sponsor/fee-bump", async (req, res) => {
@@ -302,10 +420,24 @@ export function createApp({
         throw new SponsorRefusal("request", "Provide innerXdr, network and optional submit boolean.");
       }
       const result = await sponsorService.request({ id, subject, xdr: req.body.innerXdr, network: req.body.network.toUpperCase(), submit: req.body.submit });
+      await recordAudit(req, {
+        action: "sponsor.fee_bump",
+        params: { innerXdr: req.body.innerXdr, network: req.body.network, submit: req.body.submit, hash: result.hash },
+        outcome: "approved",
+        subject,
+        network: req.body.network.toUpperCase(),
+      });
       res.json({ ...result, requestId: id });
     } catch (error) {
       // The service records decisions made after authentication itself.
       if (!subject || error.rule === "request") sponsorService.store.audit(id, subject, innerHashForAudit(req.body?.innerXdr, NETWORK_PASSPHRASE), error.rule || "session");
+      await recordAudit(req, {
+        action: "sponsor.fee_bump",
+        params: { innerXdr: req.body?.innerXdr, network: req.body?.network },
+        outcome: error.rule || "session",
+        subject,
+        network: typeof req.body?.network === "string" ? req.body.network.toUpperCase() : undefined,
+      });
       sponsorError(res, error, id);
     }
   });
@@ -844,6 +976,192 @@ export function createApp({
     if (!parsed) return;
     const network = applyNetworkOverrides(parsed.network);
     gateway.handle(req, res, network);
+  });
+
+  // --- SEP-10 authentication --------------------------------------------
+
+  app.get("/api/auth", async (req, res) => {
+    if (!authService) {
+      return res
+        .status(503)
+        .json(formatErrorResponse("AUTH_NOT_CONFIGURED", "Authentication is not configured."));
+    }
+    try {
+      const result = await authService.issueChallenge({
+        account: req.query.account,
+        network: req.query.network ?? req.get("x-kitewell-network"),
+        requestId: req.requestId ?? null,
+      });
+      res.json(result);
+    } catch (error) {
+      sendAuthError(res, error);
+    }
+  });
+
+  app.post("/api/auth", async (req, res) => {
+    if (!authService) {
+      return res
+        .status(503)
+        .json(formatErrorResponse("AUTH_NOT_CONFIGURED", "Authentication is not configured."));
+    }
+    try {
+      const result = await authService.verifyChallenge({
+        transaction: req.body?.transaction ?? req.body?.xdr,
+        network: req.body?.network ?? req.query.network ?? req.get("x-kitewell-network"),
+        requestId: req.requestId ?? null,
+      });
+      res.json(result);
+    } catch (error) {
+      sendAuthError(res, error);
+    }
+  });
+
+  app.post(
+    "/api/auth/revoke",
+    (req, res, next) => {
+      if (!authService) {
+        return res
+          .status(503)
+          .json(formatErrorResponse("AUTH_NOT_CONFIGURED", "Authentication is not configured."));
+      }
+      return authService.requireMiddleware()(req, res, next);
+    },
+    async (req, res) => {
+      try {
+        const result = await authService.revokeToken({
+          tokenId: req.auth?.tokenId,
+          expiresAtMs: req.auth?.expiresAtMs,
+          subject: req.subject ?? null,
+          network: req.auth?.network ?? null,
+          requestId: req.requestId ?? null,
+        });
+        res.json(result);
+      } catch (error) {
+        sendAuthError(res, error);
+      }
+    },
+  );
+
+  // --- Transactions: idempotent submit and unified status ---------------
+
+  app.post("/api/transactions", async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const result = await transactionService.submit({
+        envelopeXdr: body.envelopeXdr ?? body.xdr ?? body.transaction,
+        network: body.network ?? req.query.network ?? req.get("x-kitewell-network"),
+        idempotencyHeader: req.get("idempotency-key"),
+        requestId: req.requestId ?? null,
+        subject: req.subject ?? null,
+      });
+      res.status(result.statusCode).json(result.body);
+    } catch (error) {
+      if (error instanceof TransactionError) {
+        return res.status(error.status).json(error.toBody());
+      }
+      console.error("transactions:", error?.message);
+      return res
+        .status(500)
+        .json(formatErrorResponse("TRANSACTION_ERROR", "Could not process the transaction."));
+    }
+  });
+
+  app.get("/api/transactions/:hash", async (req, res) => {
+    try {
+      const status = await transactionService.getStatus({
+        hash: req.params.hash,
+        network: req.query.network ?? req.get("x-kitewell-network"),
+        waitSeconds: req.query.wait,
+      });
+      res.json(status);
+    } catch (error) {
+      if (error instanceof TransactionError) {
+        return res.status(error.status).json(error.toBody());
+      }
+      console.error("transactions:", error?.message);
+      return res
+        .status(500)
+        .json(formatErrorResponse("TRANSACTION_ERROR", "Could not read the transaction status."));
+    }
+  });
+
+  // --- Audit log (operator allowlist) -----------------------------------
+
+  function requireAuditOperator(req, res, next) {
+    if (!authService) {
+      return res
+        .status(503)
+        .json(formatErrorResponse("AUTH_NOT_CONFIGURED", "Authentication is not configured."));
+    }
+    authService.requireMiddleware()(req, res, () => {
+      // A token proves control of the key on one network only; an operator
+      // token minted for another network must not open this network's log.
+      if (req.auth?.network !== NETWORK || !auditOperators.includes(req.subject)) {
+        return res
+          .status(403)
+          .json(formatErrorResponse("FORBIDDEN", "This account is not an audit operator."));
+      }
+      next();
+    });
+  }
+
+  app.get("/api/audit", requireAuditOperator, async (req, res) => {
+    let after = 0;
+    let limit = 50;
+    try {
+      if (req.query.after !== undefined) {
+        if (!/^\d+$/.test(String(req.query.after))) throw new Error("Invalid after");
+        after = Number(req.query.after);
+      }
+      if (req.query.limit !== undefined) {
+        if (!/^\d+$/.test(String(req.query.limit))) throw new Error("Invalid limit");
+        limit = Number(req.query.limit);
+        if (limit < 1 || limit > 200) throw new Error("Invalid limit");
+      }
+    } catch (error) {
+      return res.status(400).json(formatErrorResponse("INVALID_QUERY", error.message));
+    }
+    try {
+      const entries = await readAuditEntries(persistence, { after, limit });
+      res.json({
+        entries,
+        after,
+        limit,
+        nextAfter: entries.length > 0 ? entries[entries.length - 1].seq : after,
+      });
+    } catch (error) {
+      console.error("audit:", error?.message);
+      res.status(500).json(formatErrorResponse("AUDIT_ERROR", "Could not read the audit log."));
+    }
+  });
+
+  app.get("/api/audit/export", requireAuditOperator, async (_req, res) => {
+    try {
+      const snapshot = await snapshotAuditLog(persistence);
+      const { lines } = auditSnapshotToNdjson(snapshot);
+      res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
+      res.setHeader("Cache-Control", "no-store");
+      for (const line of lines) res.write(`${line}\n`);
+      res.end();
+    } catch (error) {
+      console.error("audit:", error?.message);
+      res.status(500).json(formatErrorResponse("AUDIT_ERROR", "Could not export the audit log."));
+    }
+  });
+
+  // Body parser errors keep the unified error shape for the new routes.
+  app.use((error, _req, res, next) => {
+    if (error?.type === "entity.too.large") {
+      return res
+        .status(413)
+        .json(formatErrorResponse("ENVELOPE_TOO_LARGE", "The request body is too large."));
+    }
+    if (error?.type === "entity.parse.failed") {
+      return res
+        .status(400)
+        .json(formatErrorResponse("INVALID_JSON", "The request body is not valid JSON."));
+    }
+    return next(error);
   });
 
   return app;
