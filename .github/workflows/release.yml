@@ -1,0 +1,129 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify release commit
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    name: Build and publish release
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      actions: read
+    steps:
+      - name: Checkout tagged commit and release history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Check tag against workspace versions
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: python3 scripts/check-release-version.py "$RELEASE_TAG"
+
+      - name: Refuse to replace an existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists; refusing to replace its assets." >&2
+            exit 1
+          fi
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "20"
+          cache: npm
+
+      - name: Install npm dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Build frontend site
+        run: npm run build -w frontend
+
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        run: echo "channel=$(sed -n 's/^channel = \"\([^\"]*\)\"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+          targets: wasm32v1-none
+
+      - name: Install Stellar CLI
+        uses: stellar/stellar-cli@28484880988199233a7e8e87c97cb12dac323cb3 # v25.2.0
+        with:
+          # Pinned by SHA, so name the release explicitly for the download.
+          version: 25.2.0
+
+      - name: Build release contract Wasm
+        run: stellar contract build --manifest-path contracts/Cargo.toml --locked
+
+      - name: Assemble release artifacts and checksums
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          tar -C frontend/dist -czf "release-assets/kitewell-site-${RELEASE_TAG}.tar.gz" .
+          git archive --format=tar.gz --prefix="kitewell-backend-${RELEASE_TAG}/" \
+            --output="release-assets/kitewell-backend-${RELEASE_TAG}.tar.gz" "$GITHUB_SHA" backend
+          for crate in byte32_commit_reveal kitewell name_length_guard register_once_guard; do
+            wasm="$(find contracts -type f -path "*/target/wasm32v1-none/release/${crate}.wasm" -print -quit)"
+            if [[ -z "$wasm" ]]; then
+              echo "missing release Wasm for contract crate $crate" >&2
+              exit 1
+            fi
+            cp "$wasm" "release-assets/${crate}-${RELEASE_TAG}.wasm"
+          done
+          python3 scripts/create-release-manifest.py \
+            "release-assets/release-manifest-${RELEASE_TAG}.json" \
+            release-assets/*.wasm \
+            "release-assets/kitewell-site-${RELEASE_TAG}.tar.gz" \
+            "release-assets/kitewell-backend-${RELEASE_TAG}.tar.gz"
+          python3 scripts/create-release-manifest.py --verify \
+            "release-assets/release-manifest-${RELEASE_TAG}.json" release-assets/*.wasm \
+            "release-assets/kitewell-site-${RELEASE_TAG}.tar.gz" \
+            "release-assets/kitewell-backend-${RELEASE_TAG}.tar.gz"
+          (cd release-assets && sha256sum *.wasm *.tar.gz release-manifest-*.json > SHA256SUMS)
+
+      - name: Attest release artifacts
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "release-assets/*"
+
+      - name: Publish immutable GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          args=(--verify-tag --generate-notes)
+          previous_tag="$(git describe --tags --abbrev=0 "${GITHUB_SHA}^" 2>/dev/null || true)"
+          if [[ -n "$previous_tag" ]]; then
+            args+=(--notes-start-tag "$previous_tag")
+          fi
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            args+=(--prerelease)
+          fi
+          gh release create "$RELEASE_TAG" release-assets/* "${args[@]}" \
+            --title "$RELEASE_TAG"

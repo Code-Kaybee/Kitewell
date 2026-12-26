@@ -21,7 +21,7 @@ const legacyKeys = {
 };
 
 const keyed = new Set(["submitted", "failed", "accountSnapshot"]);
-const known = new Set([...Object.keys(legacyKeys), ...keyed, "contracts", "watchlist", "wallet", "contacts"]);
+const known = new Set([...Object.keys(legacyKeys), ...keyed, "contracts", "watchlist", "wallet", "contacts", "passkey"]);
 const sizeOf = (value) => new TextEncoder().encode(JSON.stringify(value)).length;
 const asset = (value) => /^(XLM|[A-Za-z0-9]{1,12}:G[A-Z2-7]{55})$/.test(value);
 const publicAddress = (value) => StrKey.isValidEd25519PublicKey(value) || StrKey.isValidMed25519PublicKey(value);
@@ -100,6 +100,10 @@ function normalize(collection, value, now) {
   }
   if (collection === "network" && NETWORK_IDS.has(value)) return value;
   if (collection === "wallet" && ["freighter", "albedo", "xbull", "lobstr", "walletconnect", "ledger"].includes(value)) return value;
+  if (collection === "passkey" && StrKey.isValidContract(value?.account)) {
+    const { account, credentialId } = value;
+    return { account, credentialId: typeof credentialId === "string" && /^[A-Za-z0-9_-]{1,1400}$/.test(credentialId) ? credentialId : null };
+  }
   if (collection === "hideZeroAssets" && typeof value === "boolean") return value;
   if (collection === "watchlist" && Array.isArray(value) && value.length <= 20) {
     const addresses = new Set();
@@ -231,6 +235,7 @@ export function createPersistentStore({ indexedDB, legacy, channel, now = Date.n
   let opening;
   let writeQueue = Promise.resolve();
   let message = "";
+  let fallback = false;
   const changed = () => listeners.forEach(listener => listener());
   const warn = (reason) => {
     if (!message) { message = reason; changed(); }
@@ -308,6 +313,7 @@ export function createPersistentStore({ indexedDB, legacy, channel, now = Date.n
       }
       changed();
     } catch {
+      fallback = true;
       opened?.close();
       for (const collection of Object.keys(legacyKeys)) {
         const value = legacyValue(collection);
@@ -457,6 +463,8 @@ export function createPersistentStore({ indexedDB, legacy, channel, now = Date.n
     read: async (...args) => { await open(); return snapshot(...args); },
     exportFile: () => JSON.stringify({ format: "kitewell-browser", version: VERSION, rows: [...cache.values()] }, null, 2),
     message: () => message,
+    /** True when IndexedDB failed and this tab uses the in-memory fallback. */
+    isFallback: () => fallback,
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     close() { db?.close(); channel?.close(); },
   };

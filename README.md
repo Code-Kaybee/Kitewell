@@ -151,6 +151,7 @@ features explicitly instead of calling localhost.
 | `VITE_API_BASE` | `(unset in production)` | No | Backend API base URL used by the frontend |
 | `VITE_CSP_PRESET_HOSTS_ONLY` | `false` | No | Build with `connect-src` limited to the backend and preset hosts |
 | `VITE_WALLETCONNECT_PROJECT_ID` | `(unset)` | No | WalletConnect Cloud project id; without it the WalletConnect option is disabled |
+| `VITE_PASSKEY_ACCOUNT_WASM_HASH` | `(unset)` | No | Testnet wasm hash of `contracts/passkey_account`; the built-in hash is used when unset |
 
 The backend opens the configured store at startup, applies numbered schema
 migrations in a transaction, and refuses to start when the on-disk version is

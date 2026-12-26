@@ -536,6 +536,19 @@ body {
   border-color: rgba(245, 197, 66, 0.35);
   background: rgba(245, 197, 66, 0.07);
 }
+.memo-confirm {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 13px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.memo-confirm input[type="checkbox"] {
+  margin-top: 2px;
+  flex-shrink: 0;
+}
 .transaction-failure__operations {
   display: flex;
   flex-direction: column;
@@ -934,6 +947,24 @@ body {
   }
 }
 
+/* Notification centre (#775) + predicate builder (#776) */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+.notification-centre {
+  margin: 12px 0;
+}
+.predicate-builder {
+  border-left: 2px solid var(--border, #ccc);
+  padding-left: 12px;
+  margin: 8px 0;
+}
+
 /* Issue #787: keyboard focus, dialog, status text and reduced motion. */
 .sr-only {
   position: absolute;
@@ -1117,4 +1148,116 @@ body {
 .balance-history__break-row td {
   color: var(--muted);
   font-style: italic;
+
+/* #830/#831/#832: resilience, capability status and network health */
+.capability-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.25rem 0.55rem;
+  border: 1px solid var(--border, #2a2f3a);
+  border-radius: 999px;
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+
+.capability-chip:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+
+.capability-chip__dot {
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  background: #8b93a7;
+}
+
+.capability-chip--full .capability-chip__dot { background: #35c98a; }
+.capability-chip--partial .capability-chip__dot { background: #e2b33c; }
+.capability-chip--offline .capability-chip__dot { background: #e2574c; }
+
+.network-health {
+  position: relative;
+}
+
+.network-health__panel {
+  position: absolute;
+  top: calc(100% + 0.5rem);
+  right: 0;
+  z-index: 40;
+  width: min(46rem, 92vw);
+  padding: 1rem;
+  border: 1px solid var(--border, #2a2f3a);
+  border-radius: 0.75rem;
+  background: var(--surface, #12161f);
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.45);
+}
+
+.network-health__heading {
+  justify-content: space-between;
+  align-items: center;
+}
+
+.network-health__table {
+  width: 100%;
+  margin: 0.75rem 0;
+  font-size: 0.78rem;
+  white-space: nowrap;
+}
+
+.network-health__table td:last-child {
+  white-space: normal;
+  min-width: 12rem;
+}
+
+.network-health__row--lagging th,
+.network-health__row--lagging td { color: #e2b33c; }
+.network-health__row--unreachable th,
+.network-health__row--unreachable td { color: #e2574c; }
+
+.status-pill {
+  display: inline-block;
+  padding: 0.1rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  border: 1px solid currentColor;
+}
+
+.status-pill--current { color: #35c98a; }
+.status-pill--lagging { color: #e2b33c; }
+.status-pill--unreachable { color: #e2574c; }
+
+.panel-skeleton {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 1rem 0;
+  color: var(--muted, #8b93a7);
+}
+
+.error-boundary__diagnostics {
+  width: 100%;
+  margin: 0.5rem 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.75rem;
+}
+
+.qr-code-panel--loading {
+  min-height: 6rem;
+  justify-content: center;
+}
+
+.storage-fallback-notice {
+  margin-bottom: 0.75rem;
+}
+
+/* The header must paint above the main column so the health popover is not covered. */
+.header {
+  z-index: 10;
+}
+
+.network-health__scroll {
+  overflow-x: auto;
+  max-width: 100%;
 }

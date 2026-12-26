@@ -51,7 +51,7 @@ export function decodeRegistryEvent(event, contractId) {
       const [name, isNew] = Array.isArray(value) ? value : [null, null];
       if (
         address &&
-        StellarSdk.StrKey.isValidEd25519PublicKey(address) &&
+        (StellarSdk.StrKey.isValidEd25519PublicKey(address) || StellarSdk.StrKey.isValidContract(address)) &&
         typeof name === "string"
       ) {
         return {

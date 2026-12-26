@@ -103,8 +103,11 @@ describe("threshold-aware signing", () => {
     expect(events[0].publicKey).toBe(user);
     expect(signTransactionMock).not.toHaveBeenCalled();
     expect(horizonServerMock.submitTransaction).not.toHaveBeenCalled();
-    // The flow's own load is reused, not repeated.
-    expect(horizonServerMock.loadAccount).toHaveBeenCalledTimes(1);
+    // The flow's own load is reused, not repeated. The destination is loaded
+    // once for the SEP-29 memo-required check.
+    const loaded = horizonServerMock.loadAccount.mock.calls.map(([id]) => id);
+    expect(loaded.filter((id) => id === user)).toHaveLength(1);
+    expect(loaded.filter((id) => id !== user)).toEqual([destination]);
   });
 
   it("stops before the wallet when the key is not a signer at all", async () => {

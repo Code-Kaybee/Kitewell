@@ -22,6 +22,22 @@ export default defineConfig(({ mode }) => {
   return {
     base: '/kitewell/',
     plugins: [react(), contentSecurityPolicy(csp), offlineShell()],
+    build: {
+      rolldownOptions: {
+        output: {
+          // The Stellar SDK changes rarely and is shared by every panel. A
+          // stable vendor chunk keeps it out of the entry chunk (#833).
+          codeSplitting: {
+            groups: [
+              {
+                name: "stellar-sdk",
+                test: /node_modules[\\/]@stellar[\\/]/,
+              },
+            ],
+          },
+        },
+      },
+    },
     resolve: {
       alias: {
         buffer: bufferPath,

@@ -31,7 +31,8 @@ export const ROUTE_SCHEMAS = Object.freeze([
     },
   }),
   route("registryBuilder", "GET", "/api/registry/builders/:address", {
-    pathParams: { address: { type: "address" } },
+    // A builder may be a contract account (a passkey account), so C-addresses are valid here.
+    pathParams: { address: { type: "address", allowContract: true } },
     query: { network: { type: "network" } },
   }),
   route("account", "GET", "/api/account/:address", {
@@ -178,6 +179,7 @@ function parseValue(spec, raw, name) {
 
   switch (spec.type) {
     case "address": {
+      if (spec.allowContract && StellarSdk.StrKey.isValidContract(raw)) return raw;
       // Use the shared format check first, then confirm the StrKey checksum.
       if (!isValidStellarAddress(raw) || !StellarSdk.StrKey.isValidEd25519PublicKey(raw)) {
         throw validationError("invalid_address", "Invalid Stellar public key");

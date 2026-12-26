@@ -39,9 +39,28 @@ pub mod types;
 pub use errors::Error;
 pub use types::{CommitRecord, CommitStatus};
 
-use soroban_sdk::{contract, contractimpl, Address, Bytes, Env};
+use soroban_sdk::{contract, contractimpl, contractmeta, Address, Bytes, Env};
 
 use crate::errors::Error as ContractError;
+
+/// Interface revision of the commit-reveal entry points.
+///
+/// Keep in sync with the `interface_version` contract metadata entry.
+pub const INTERFACE_VERSION: u32 = 1;
+
+contractmeta!(key = "name", val = "Byte32 Commit Reveal");
+contractmeta!(
+    key = "desc",
+    val = "Generic 32-byte commit-reveal primitive for Soroban"
+);
+contractmeta!(
+    key = "source_repo",
+    val = "https://github.com/Kitewell-lab/Kitewell"
+);
+contractmeta!(key = "version", val = env!("CARGO_PKG_VERSION"));
+contractmeta!(key = "interface_version", val = "1");
+#[cfg(has_build_commit)]
+contractmeta!(key = "commit", val = env!("KITEWELL_BUILD_COMMIT_VALUE"));
 
 #[contract]
 pub struct Byte32CommitReveal;

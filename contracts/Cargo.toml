@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["kitewell", "byte32_commit_reveal", "name_length_guard", "register_once_guard"]
+members = ["kitewell", "byte32_commit_reveal", "name_length_guard", "register_once_guard", "passkey_account"]
 
 [profile.release]
 opt-level = "z"

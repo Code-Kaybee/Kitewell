@@ -1,3 +1,4 @@
+import { isBuilderAddress } from "./builderLookup";
 import { checkComposedOperations } from "./composePreflight";
 import {
   assertWalletNetwork,
@@ -63,6 +64,7 @@ import {
 import { createKitewellClient, describeContractError } from "./kitewellClient";
 import { normalizePendingAction } from "./pendingActionRow";
 import { requestSponsoredFeeBump, fetchRegistryViaApi } from "./api";
+import { capabilities } from "./capabilities";
 import {
   buildClassicFeeBump,
   buildClassicTransaction,
@@ -81,6 +83,7 @@ import {
   transactionFeeComponents,
   transactionFeeRate,
 } from "./feeBumpPricing";
+import { readWasmContractMeta } from "./contractMeta.js";
 
 /** Record a signed envelope with the captured Lab network. */
 function rememberSubmission(signedTx, meta = {}) {
@@ -101,6 +104,13 @@ import {
   parseXlmToStroops,
   remainsAboveMinimum,
 } from "./accountReserve";
+import { buildEscrowClaimants, deriveBalanceIds } from "./escrowFlow";
+import {
+  MAX_CLAIMANTS,
+  predicatePresets,
+  predicateToXdr,
+  validatePredicate,
+} from "./claimPredicate";
 import { horizonFailureError } from "./submitFailure";
 import {
   decodeSorobanFailure,
@@ -115,6 +125,21 @@ export {
   CANCELLED_RESULT,
   submitFailureResult,
 } from "./submitFailure";
+
+import {
+  assertMemoRequirement,
+  checkMemoRequired,
+  clearMemoRequiredCache,
+  hasTransactionMemo,
+  MemoRequiredError,
+} from "./memoRequired";
+
+export {
+  checkMemoRequired,
+  clearMemoRequiredCache,
+  hasTransactionMemo,
+  MemoRequiredError,
+};
 
 /**
  * Account records loaded in the last few seconds, by Horizon URL and id, so
@@ -1042,10 +1067,14 @@ export async function readKitewellState(contractId, viewerAddress) {
   if (!StellarSdk.StrKey.isValidContract(contractId)) {
     throw new Error("Contract ID must be a valid Soroban contract strkey (C…).");
   }
-  try {
-    return await fetchRegistryViaApi(contractId, viewerAddress, getActiveNetwork().id);
-  } catch {
-    // The backend may be offline or configured for a different contract.
+  const networkId = getActiveNetwork().id;
+  if (capabilities.can("registry", { networkId })) {
+    try {
+      return await fetchRegistryViaApi(contractId, viewerAddress, networkId);
+    } catch (error) {
+      capabilities.recordFailure(error);
+      // The backend may be offline or configured for a different contract.
+    }
   }
   try {
     return { ...(await kitewellClient(contractId).readState(viewerAddress)), archived: false };
@@ -2247,29 +2276,79 @@ async function submitSignedTransaction(signedTx, meta = {}) {
   );
 }
 
-export function buildClaimPredicate(mode, ledgerTime) {
+
+/**
+ * Build an SDK claim predicate. Accepts either a claimPredicate model
+ * node (#776, full grammar) or the legacy (mode, ledgerTime) pair:
+ * "unconditional" | "notBefore" | "notAfter".
+ */
+export function buildClaimPredicate(modeOrNode, ledgerTime) {
+  if (modeOrNode && typeof modeOrNode === "object") {
+    return predicateToXdr(modeOrNode);
+  }
+  const mode = modeOrNode;
   if (mode === "unconditional") {
     return StellarSdk.Claimant.predicateUnconditional();
   }
-
   const normalized = String(ledgerTime ?? "").trim();
-  if (!/^\d+$/.test(normalized) || BigInt(normalized) < 0n) {
+  if (!/^\d+$/.test(normalized)) {
     throw new Error("Ledger time must be a non-negative Unix timestamp.");
   }
-
-  const before = StellarSdk.Claimant.predicateBeforeAbsoluteTime(normalized);
   if (mode === "notBefore") {
-    return StellarSdk.Claimant.predicateNot(before);
+    return predicateToXdr(predicatePresets.afterTime(normalized));
   }
   if (mode === "notAfter") {
-    return before;
+    return predicateToXdr(predicatePresets.untilDeadline(normalized));
   }
   throw new Error("Unsupported claim predicate.");
 }
 
+/**
+ * Normalise a claimant list ([{ destination, predicate }]) into SDK
+ * Claimant objects, enforcing the protocol maximum and rejecting
+ * duplicate destinations (#776).
+ */
+export function buildClaimants(claimants) {
+  if (!Array.isArray(claimants) || claimants.length === 0) {
+    throw new Error("Add at least one claimant.");
+  }
+  if (claimants.length > MAX_CLAIMANTS) {
+    throw new Error(
+      `A claimable balance can have at most ${MAX_CLAIMANTS} claimants.`
+    );
+  }
+  const seen = new Set();
+  return claimants.map((claimant) => {
+    const destination = String(claimant?.destination ?? "").trim();
+    if (!StellarSdk.StrKey.isValidEd25519PublicKey(destination)) {
+      throw new Error("Claimant must be a valid Stellar public key (G…).");
+    }
+    if (seen.has(destination)) {
+      throw new Error(`Duplicate claimant ${destination}.`);
+    }
+    seen.add(destination);
+    const predicate = claimant.predicate ?? { type: "unconditional" };
+    validatePredicate(predicate);
+    return new StellarSdk.Claimant(destination, predicateToXdr(predicate));
+  });
+}
+
+function resolveSdkAsset(asset) {
+  if (!asset) throw new Error("Choose an asset you hold.");
+  return asset.isNative
+    ? StellarSdk.Asset.native()
+    : new StellarSdk.Asset(asset.code, asset.issuer);
+}
+
+/**
+ * Create a claimable balance. Either pass `claimants`
+ * ([{ destination, predicate }] model nodes, up to 10) or the legacy
+ * single `claimant` + `predicateMode`/`ledgerTime` pair.
+ */
 export async function createClaimableBalanceWithFreighter({
   publicKey,
   claimant,
+  claimants,
   amount,
   asset,
   predicateMode = "unconditional",
@@ -2278,30 +2357,35 @@ export async function createClaimableBalanceWithFreighter({
   if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
     throw new Error("Connect a valid Freighter address first.");
   }
-  if (!StellarSdk.StrKey.isValidEd25519PublicKey(claimant)) {
-    throw new Error("Claimant must be a valid Stellar public key (G…).");
-  }
-  if (!asset) {
-    throw new Error("Choose an asset you hold.");
-  }
-
+  const sdkAsset = resolveSdkAsset(asset);
   const normalizedAmount = normalizeAmount(amount, "Claimable balance amount");
   if (parseFloat(normalizedAmount) <= 0) {
     throw new Error("Claimable balance amount must be greater than zero.");
   }
-
-  const sdkAsset = asset.isNative
-    ? StellarSdk.Asset.native()
-    : new StellarSdk.Asset(asset.code, asset.issuer);
-  const predicate = buildClaimPredicate(predicateMode, ledgerTime);
-  const claimants = [new StellarSdk.Claimant(claimant, predicate)];
+  const sdkClaimants = claimants
+    ? buildClaimants(claimants)
+    : buildClaimants([
+        {
+          destination: claimant,
+          predicate:
+            predicateMode === "unconditional"
+              ? { type: "unconditional" }
+              : predicateMode === "notBefore"
+                ? predicatePresets.afterTime(String(ledgerTime).trim())
+                : predicateMode === "notAfter"
+                  ? predicatePresets.untilDeadline(String(ledgerTime).trim())
+                  : (() => {
+                      throw new Error("Unsupported claim predicate.");
+                    })(),
+        },
+      ]);
 
   const sourceAccount = await loadClassicSource(publicKey);
   const transaction = buildClassic(sourceAccount, [
       StellarSdk.Operation.createClaimableBalance({
         asset: sdkAsset,
         amount: normalizedAmount,
-        claimants,
+        claimants: sdkClaimants,
       })
     ], { timeout: 180 });
 
@@ -2328,6 +2412,87 @@ export async function claimClaimableBalanceWithFreighter(publicKey, balanceId) {
       })
     ], { timeout: 180 });
 
+  return signAndSubmit(transaction, publicKey);
+}
+
+/**
+ * Create one or more time-boxed escrows in a single transaction (#777).
+ * Each escrow: recipient claims until the deadline, sender reclaims
+ * after it. Returns { result, balanceIds } with ids derived from the
+ * built transaction (verify against Horizon after submission).
+ */
+export async function createEscrowsWithFreighter({ publicKey, escrows } = {}) {
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+    throw new Error("Connect a valid Freighter address first.");
+  }
+  if (!Array.isArray(escrows) || escrows.length === 0) {
+    throw new Error("Add at least one escrow.");
+  }
+  if (escrows.length > MAX_COMPOSED_OPERATIONS) {
+    throw new Error(
+      `A transaction can contain at most ${MAX_COMPOSED_OPERATIONS} operations.`
+    );
+  }
+  const operations = escrows.map((escrow) => {
+    const normalizedAmount = normalizeAmount(escrow.amount, "Escrow amount");
+    if (parseFloat(normalizedAmount) <= 0) {
+      throw new Error("Escrow amount must be greater than zero.");
+    }
+    return StellarSdk.Operation.createClaimableBalance({
+      asset: resolveSdkAsset(escrow.asset),
+      amount: normalizedAmount,
+      claimants: buildClaimants(
+        buildEscrowClaimants({
+          sender: publicKey,
+          recipient: escrow.recipient,
+          deadlineSec: escrow.deadlineSec,
+        })
+      ),
+    });
+  });
+  const sourceAccount = await getServer().loadAccount(publicKey);
+  const builder = new StellarSdk.TransactionBuilder(sourceAccount, {
+    fee: StellarSdk.BASE_FEE,
+    networkPassphrase: currentPassphrase(),
+  });
+  operations.forEach((operation) => builder.addOperation(operation));
+  const transaction = builder.setTimeout(180).build();
+  const balanceIds = deriveBalanceIds(transaction);
+  const result = await signAndSubmit(transaction, publicKey);
+  return { result, balanceIds };
+}
+
+/**
+ * Claim a claimable balance, optionally adding the missing trustline
+ * in the same transaction first (#777 incoming escrows).
+ */
+export async function claimWithOptionalTrustlineWithFreighter(
+  publicKey,
+  balanceId,
+  trustlineAsset = null
+) {
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+    throw new Error("Connect a valid Freighter address first.");
+  }
+  const normalizedId = normalizeClaimableBalanceId(balanceId);
+  const sourceAccount = await getServer().loadAccount(publicKey);
+  const builder = new StellarSdk.TransactionBuilder(sourceAccount, {
+    fee: StellarSdk.BASE_FEE,
+    networkPassphrase: currentPassphrase(),
+  });
+  if (trustlineAsset && !trustlineAsset.isNative) {
+    builder.addOperation(
+      StellarSdk.Operation.changeTrust({
+        asset: new StellarSdk.Asset(trustlineAsset.code, trustlineAsset.issuer),
+      })
+    );
+  }
+  const transaction = builder
+    .addOperation(
+      StellarSdk.Operation.claimClaimableBalance({ balanceId: normalizedId })
+    )
+    .setTimeout(180)
+    .build();
   return signAndSubmit(transaction, publicKey);
 }
 
@@ -2571,6 +2736,88 @@ export async function submitComposedOperations(publicKey, entries, { onFindings,
   }
 }
 
+/**
+ * Build, sign and submit one batch-payout chunk (#778). Rows carry an
+ * `action` from batchPayout validation: payment | create-account |
+ * claimable (recipient until the reclaim delay, sender after it).
+ * Failures carry { failedIndex, code } for isolation, or
+ * { unknownOutcome, hash } when Horizon gave no verdict — the caller
+ * must resolve the hash before any retry.
+ */
+export async function submitBatchChunkWithFreighter(
+  publicKey,
+  rows,
+  { memo = "", memoType = "text", reclaimDelaySec = 30 * 86400 } = {}
+) {
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+    throw new Error("Connect a valid Freighter address first.");
+  }
+  assertComposedEntries(rows);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const operations = rows.map((row) => {
+    const asset = resolvePaymentAsset(row.assetSpec);
+    const amount = normalizeAmount(row.amount, "Payout amount");
+    if (row.action === "create-account") {
+      return StellarSdk.Operation.createAccount({
+        destination: row.baseAddress || row.destination,
+        startingBalance: amount,
+      });
+    }
+    if (row.action === "claimable") {
+      return StellarSdk.Operation.createClaimableBalance({
+        asset,
+        amount,
+        claimants: buildClaimants(
+          buildEscrowClaimants({
+            sender: publicKey,
+            recipient: row.baseAddress || row.destination,
+            deadlineSec: String(nowSec + Number(reclaimDelaySec)),
+          })
+        ),
+      });
+    }
+    return StellarSdk.Operation.payment({
+      destination: row.destination,
+      asset,
+      amount,
+    });
+  });
+  const sourceAccount = await getServer().loadAccount(publicKey);
+  const builder = new StellarSdk.TransactionBuilder(sourceAccount, {
+    fee: StellarSdk.BASE_FEE,
+    networkPassphrase: currentPassphrase(),
+  });
+  operations.forEach((operation) => builder.addOperation(operation));
+  // Never shorten a memo: createMemo refuses one that does not fit.
+  const chunkMemo = memo ? createMemo(memoType || "text", String(memo)) : null;
+  if (chunkMemo) builder.addMemo(chunkMemo);
+  const transaction = builder.setTimeout(180).build();
+  const signedTx = await signWithFreighter(transaction.toXDR(), publicKey);
+  try {
+    return await getServer().submitTransaction(signedTx);
+  } catch (error) {
+    const failure = getTransactionFailure(error);
+    if (failure) {
+      const codes =
+        error?.response?.data?.extras?.result_codes?.operations || [];
+      const failedIndex = getFailedOperationIndex(error);
+      const wrapped = new Error("Batch transaction failed on the network.");
+      wrapped.failedIndex = failedIndex;
+      wrapped.code =
+        (failedIndex !== undefined && codes[failedIndex]) || "tx_failed";
+      throw wrapped;
+    }
+    // No Horizon verdict: the transaction may or may not have applied.
+    const wrapped = new Error(
+      "Batch transaction outcome is unknown; it will be checked by hash before any retry."
+    );
+    wrapped.unknownOutcome = true;
+    wrapped.hash = signedTx.hash().toString("hex");
+    wrapped.maxTime = Number(transaction.timeBounds?.maxTime) || null;
+    throw wrapped;
+  }
+}
+
 function amountToStroops(value) {
   const [whole, fraction = ""] = String(value).trim().split(".");
   return (
@@ -2748,7 +2995,8 @@ export async function buildPaymentEnvelope(
   amount,
   asset = null,
   memoType = "text",
-  memo = ""
+  memo = "",
+  options = {}
 ) {
   const isAccountAddress =
     StellarSdk.StrKey.isValidEd25519PublicKey(destination) ||
@@ -2759,16 +3007,26 @@ export async function buildPaymentEnvelope(
     );
   }
 
+  const paymentAsset = resolvePaymentAsset(asset);
+  const transactionMemo = createMemo(memoType, memo);
+  await assertMemoRequirement({
+    destination,
+    memo: transactionMemo,
+    allowMissingMemo: Boolean(options?.allowMissingMemo),
+    server: getServer(),
+    bypassCache: true,
+  });
+
   return buildUnsignedEnvelope(
     publicKey,
     [
       StellarSdk.Operation.payment({
         destination,
-        asset: resolvePaymentAsset(asset),
+        asset: paymentAsset,
         amount: amount.toString(),
       }),
     ],
-    { memo: createMemo(memoType, memo) }
+    { memo: transactionMemo }
   );
 }
 
@@ -2805,7 +3063,8 @@ export async function sendPaymentWithFreighter(
   memoType = "text",
   memo = "",
   minTime = null,
-  maxTime = null
+  maxTime = null,
+  options = {}
 ) {
   const isAccountAddress =
     StellarSdk.StrKey.isValidEd25519PublicKey(destination) ||
@@ -2841,14 +3100,22 @@ export async function sendPaymentWithFreighter(
     }
   }
 
+  const paymentAsset = resolvePaymentAsset(asset);
   const transactionMemo = createMemo(memoType, memo);
+  await assertMemoRequirement({
+    destination: resolvedDestination,
+    memo: transactionMemo,
+    allowMissingMemo: Boolean(options?.allowMissingMemo),
+    server: getServer(),
+    bypassCache: true,
+  });
   const sourceAccount = await loadClassicSource(publicKey);
   const transaction = buildClassic(
     sourceAccount,
     [
       StellarSdk.Operation.payment({
         destination: resolvedDestination,
-        asset: resolvePaymentAsset(asset),
+        asset: paymentAsset,
         amount: amount.toString(),
       }),
     ],
@@ -2885,6 +3152,9 @@ export async function pathPaymentWithFreighter({
   sendMax,
   path = "",
   timeoutSeconds = 60,
+  memoType = "text",
+  memo = "",
+  allowMissingMemo = false,
 } = {}) {
   if (mode !== "strictSend" && mode !== "strictReceive") {
     throw new Error(`Unsupported path payment mode: ${mode}`);
@@ -2897,6 +3167,7 @@ export async function pathPaymentWithFreighter({
   const sourceAsset = buildAsset(sendAsset);
   const destinationAsset = buildAsset(destAsset);
   const intermediatePath = parsePathAssets(path);
+  const transactionMemo = createMemo(memoType, memo);
 
   const amountValue = normalizeAmount(
     amount,
@@ -2927,9 +3198,19 @@ export async function pathPaymentWithFreighter({
         path: intermediatePath,
       });
 
+  const server = getServer();
+  await assertMemoRequirement({
+    destination: resolvedDestination,
+    memo: transactionMemo,
+    allowMissingMemo: Boolean(allowMissingMemo),
+    server,
+    bypassCache: true,
+  });
+
   // Load the account immediately before building so a stale sequence is refused.
   const sourceAccount = await loadClassicSource(publicKey);
   const transaction = buildClassic(sourceAccount, [operation], {
+    memo: transactionMemo,
     timeout: timeoutSeconds,
   });
 
@@ -3348,19 +3629,31 @@ export const manageDataEntryWithFreighter = manageDataWithFreighter;
 export async function mergeAccountWithFreighter(
   publicKey,
   destination,
-  retypeDestination
+  retypeDestination,
+  options = {}
 ) {
   validateAccountMerge(publicKey, destination, retypeDestination);
+  const transactionMemo = createMemo(
+    options?.memoType ?? "text",
+    options?.memo ?? ""
+  );
   const blockers = await getAccountMergeBlockers(publicKey);
   if (blockers.length) {
     throw new Error(
       `Account cannot be merged. Remove these blockers first: ${blockers.join("; ")}`
     );
   }
+  await assertMemoRequirement({
+    destination,
+    memo: transactionMemo,
+    allowMissingMemo: Boolean(options?.allowMissingMemo),
+    server: getServer(),
+    bypassCache: true,
+  });
   const sourceAccount = await loadClassicSource(publicKey);
   const transaction = buildClassic(sourceAccount, [
       StellarSdk.Operation.accountMerge({ destination })
-    ], { timeout: 180 });
+    ], { memo: transactionMemo, timeout: 180 });
   return signAndSubmit(transaction, publicKey);
 }
 
@@ -3745,7 +4038,7 @@ export function mapKitewellEvents(rawEvents = [], contractId) {
           typeof topic1Raw.switch === "function" &&
           topic1Raw.switch().value === 18; // scvAddress
         const caller = isAddressTopic ? nativeOrValue(topic1Raw) : null;
-        if (isAddressTopic && caller && StellarSdk.StrKey.isValidEd25519PublicKey(caller)) {
+        if (isAddressTopic && caller && isBuilderAddress(caller)) {
           return {
             ...common,
             type: "register",
@@ -3769,7 +4062,7 @@ export function mapKitewellEvents(rawEvents = [], contractId) {
       if (kind === "moderate_remove" || kind === "lift_block") {
         const topic1Raw = topic[1];
         const address = addressTopic(topic1Raw) ? nativeOrValue(topic1Raw) : null;
-        if (address && StellarSdk.StrKey.isValidEd25519PublicKey(address)) {
+        if (address && isBuilderAddress(address)) {
           return {
             ...common,
             type: kind,
@@ -3873,7 +4166,7 @@ function hexToBytes(hex) {
  * Read the TTL for a contract instance and its Wasm code from the ledger.
  *
  * @param {string} contractId Contract address (C…)
- * @returns {Promise<{ instanceTTL: number|null, codeTTL: number|null, wasmHash: string|null, currentLedger: number }>}
+ * @returns {Promise<{ instanceTTL: number|null, codeTTL: number|null, wasmHash: string|null, currentLedger: number, contractMeta: Array<{key: string, value: string}> }>}
  */
 export async function readContractTTL(contractId) {
   if (!StellarSdk.StrKey.isValidContract(contractId)) {
@@ -3894,6 +4187,7 @@ export async function readContractTTL(contractId) {
   let instanceTTL = null;
   let codeTTL = null;
   let wasmHash = null;
+  let contractMeta = [];
 
   try {
     const entryResponse = await sorobanRpc.getLedgerEntries(contractKey);
@@ -3922,7 +4216,21 @@ export async function readContractTTL(contractId) {
 
               const codeResponse = await sorobanRpc.getLedgerEntries(codeKey);
               if (codeResponse.entries && codeResponse.entries.length > 0) {
-                codeTTL = codeResponse.entries[0].liveUntilLedgerSeq || null;
+                const codeEntry = codeResponse.entries[0];
+                codeTTL = codeEntry.liveUntilLedgerSeq || null;
+                if (codeEntry.val) {
+                  try {
+                    const codeData =
+                      typeof codeEntry.val === "string"
+                        ? StellarSdk.xdr.LedgerEntryData.fromXDR(codeEntry.val, "base64")
+                        : codeEntry.val;
+                    if (codeData.switch() === StellarSdk.xdr.LedgerEntryType.contractCode()) {
+                      contractMeta = readWasmContractMeta(codeData.contractCode().code());
+                    }
+                  } catch (err) {
+                    console.error("Error reading contract metadata:", err);
+                  }
+                }
               }
             }
           }
@@ -3933,7 +4241,7 @@ export async function readContractTTL(contractId) {
     console.error("Error reading TTL:", err);
   }
 
-  return { instanceTTL, codeTTL, wasmHash, currentLedger };
+  return { instanceTTL, codeTTL, wasmHash, currentLedger, contractMeta };
 }
 
 /**
@@ -5161,7 +5469,7 @@ export function filterEventsByBuilder(events = [], builderAddress) {
     return { events: events || [], active: false, filteredOutNonBuilder: false };
   }
   const trimmed = builderAddress.trim();
-  if (!StellarSdk.StrKey.isValidEd25519PublicKey(trimmed)) {
+  if (!isBuilderAddress(trimmed)) {
     throw new Error("Invalid builder address.");
   }
   const matching = (events || []).filter((e) => {

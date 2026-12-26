@@ -1,0 +1,10 @@
+{
+  "baseline": {
+    "entryRawBytes": 849696,
+    "entryGzipBytes": 239531,
+    "totalRawBytes": 2019089,
+    "totalGzipBytes": 585257
+  },
+  "regressionMarginPercent": 5,
+  "_documentation": "Budgets are the measured production build (entry chunk + all emitted JS/CSS chunks) plus a 5% regression margin. CI fails when a measured size exceeds baseline * (1 + regressionMarginPercent / 100). Raise the baseline deliberately when a justified change grows the bundle; never raise the margin to hide a regression."
+}

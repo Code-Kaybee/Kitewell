@@ -1,0 +1,18 @@
+changelog:
+  categories:
+    - title: Frontend
+      labels:
+        - frontend
+    - title: Backend
+      labels:
+        - backend
+    - title: Contracts
+      labels:
+        - contract
+    - title: Other changes
+      labels:
+        - "*"
+  exclude:
+    labels:
+      - skip-changelog
+      - dependencies

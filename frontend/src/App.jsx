@@ -1,5 +1,10 @@
-import { useState, useCallback, useEffect, useRef, useMemo } from "react";
+import { useState, useCallback, useEffect, useRef, useMemo, lazy, Suspense } from "react";
 import { persistentStore } from "./persistentStore.js";
+import { PanelBoundary, PanelSkeleton } from "./ErrorBoundary.jsx";
+import CapabilityStatusChip from "./CapabilityStatusChip.jsx";
+import NetworkHealthPanel from "./NetworkHealthPanel.jsx";
+import { capabilities } from "./capabilities.js";
+import { globalErrorCollector } from "./diagnostics.js";
 import { rememberBalances, findSnapshot } from "./accountSnapshot.js";
 import { actionBlockReason, connectivity, useConnectivity } from "./connectivity.js";
 import { useUpdateReady } from "./offlineShell.js";
@@ -12,12 +17,21 @@ import {
   saveLocalContract,
 } from "./contractIdStore.js";
 import { labNetworkKey, loadLabNetwork } from "./labNetwork.js";
+import {
+  checkContractInterfaceVersion,
+  EXPECTED_INTERFACE_VERSION,
+} from "./contractMeta.js";
 import { createSubmitGuard } from "./submitGuard.js";
 import { getFeeControls, loadFeeSetting, saveFeeSetting } from "./feeSetting.js";
 import { downloadTxLog } from "./txLog.js";
 import TransactionFailureNotice from "./TransactionFailureNotice.jsx";
+import { ClaimableCreatePanel } from "./ClaimableCreatePanel.jsx";
+import { EscrowPanel } from "./EscrowPanel.jsx";
+import { NotificationCentre } from "./NotificationCentre.jsx";
+import { BatchPayoutPanel } from "./BatchPayoutPanel.jsx";
+import MemoRequiredNotice from "./MemoRequiredNotice.jsx";
+import { useMemoRequiredCheck } from "./useMemoRequiredCheck.js";
 import { checkRpcNetworkAgreement } from "./rpcNetworkCheck";
-import ComposePanel from "./ComposePanel";
 import ContactsPanel from "./ContactsPanel.jsx";
 import AddressDisplay from "./AddressDisplay.jsx";
 import LookalikeConfirmation from "./LookalikeConfirmation.jsx";
@@ -236,7 +250,7 @@ import {
   previewAccountSponsorshipReclaim,
   reclaimAccountSponsorshipsWithFreighter,
 } from "./sponsorshipRevoke";
-import { decodeEnvelope, formatArgumentValue } from "./envelopeDecoder";
+import { formatArgumentValue } from "./argumentFormat";
 import {
   formatSimulationFee,
   hasMaterialFeeChange,
@@ -265,7 +279,6 @@ import {
   pathPaymentBoundFromQuote,
 } from "./pathPaymentQuote";
 import { decodeTransactionEnvelope } from "./txInspector";
-import TransactionHashLookup from "./TransactionHashLookup";
 import SigningPassphraseConfirmation from "./SigningPassphraseConfirmation";
 import WalletPicker from "./WalletPicker";
 import LedgerAccountPicker from "./LedgerAccountPicker";
@@ -277,10 +290,12 @@ import {
   walletOptions,
 } from "./walletRegistry";
 import { getWalletAdapter } from "./walletAdapter";
-import MultisigCosignPanel from "./MultisigCosignPanel";
+import PasskeyPanel from "./PasskeyPanel";
+import { PASSKEY_ACCOUNT_WASM_HASH } from "./passkeyAccount";
+import { signTransactionWithWallet } from "./walletAdapter";
+import { getRpcServerFor } from "./networkContext";
 import SigningRequirementsList from "./SigningRequirementsList";
 import { watchWallet } from "./walletAdapter";
-import LabAdminPanel from "./LabAdminPanel";
 import { completeWebAuthChallenge } from "./sep10WebAuth";
 import { loadIssuerCurrencyList } from "./issuerToml";
 import {
@@ -299,11 +314,6 @@ import {
   getSequenceSnapshot,
   syncSequenceSession,
 } from "./sequenceCoordinator";
-import LabContractState from "./LabContractState";
-import AccountPortfolio from "./AccountPortfolio";
-import ContractInspector from "./ContractInspector";
-import CommitRevealPanel from "./CommitRevealPanel";
-import AccountOperationExport from "./AccountOperationExport";
 import TabBar from "./TabBar";
 import AccessibleDialog from "./AccessibleDialog";
 import Announcer from "./Announcer.jsx";
@@ -354,6 +364,17 @@ const TABS = [
   "Liquidity",
 ];
 const HOLDERS_PER_PAGE = 100;
+
+// Heavy panels are loaded on first use so the Lab entry chunk stays small (#833).
+const ComposePanel = lazy(() => import("./ComposePanel"));
+const TransactionHashLookup = lazy(() => import("./TransactionHashLookup"));
+const MultisigCosignPanel = lazy(() => import("./MultisigCosignPanel"));
+const LabAdminPanel = lazy(() => import("./LabAdminPanel"));
+const LabContractState = lazy(() => import("./LabContractState"));
+const AccountPortfolio = lazy(() => import("./AccountPortfolio"));
+const ContractInspector = lazy(() => import("./ContractInspector"));
+const CommitRevealPanel = lazy(() => import("./CommitRevealPanel"));
+const AccountOperationExport = lazy(() => import("./AccountOperationExport"));
 function readHideZeroAssetsPreference() {
   return readNetworkSetting("hideZeroAssets") ?? false;
 }
@@ -493,6 +514,7 @@ export default function App() {
   const [walletNotice, setWalletNotice] = useState(null);
   const [networkId, setNetworkId] = useState(getActiveNetworkId());
   const [qrCodeDataUrl, setQrCodeDataUrl] = useState(null);
+  const [qrCodePending, setQrCodePending] = useState(false);
   const [customNetworkForm, setCustomNetworkForm] = useState({
     name: "",
     horizonUrl: "",
@@ -704,6 +726,7 @@ export default function App() {
   const [envelopeXdr, setEnvelopeXdr] = useState("");
   const [decodedEnvelope, setDecodedEnvelope] = useState(null);
   const [decodeError, setDecodeError] = useState(null);
+  const [decodePending, setDecodePending] = useState(false);
   // A flow the connected key could not fully authorise, offered to co-signing.
   const [cosignOffer, setCosignOffer] = useState(null);
   const [cosignSeed, setCosignSeed] = useState(null);
@@ -736,13 +759,6 @@ export default function App() {
     assetKey: "",
     holder: "",
     amount: "",
-  });
-  const [claimableForm, setClaimableForm] = useState({
-    claimant: "",
-    amount: "",
-    assetKey: "native",
-    predicateMode: "unconditional",
-    ledgerTime: "",
   });
   const [claimableResult, setClaimableResult] = useState(null);
   const [claimableToClaim, setClaimableToClaim] = useState([]);
@@ -1170,6 +1186,27 @@ export default function App() {
   }
   const memoField = MEMO_FIELDS[sendForm.memoType];
   const activeNetwork = getActiveNetwork();
+  const memoCheckNetworkKey = `${activeNetwork.id}|${activeNetwork.horizonUrl}`;
+  const sendMemoCheck = useMemoRequiredCheck({
+    destination: sendForm.destination,
+    memoType: sendForm.memoType,
+    memo: sendForm.memo,
+    networkKey: memoCheckNetworkKey,
+    networkContext: activeNetwork,
+    enabled: activeTab === "Send",
+  });
+  const pathMemoCheck = useMemoRequiredCheck({
+    destination: pathForm.destination,
+    networkKey: memoCheckNetworkKey,
+    networkContext: activeNetwork,
+    enabled: activeTab === "Path",
+  });
+  const mergeMemoCheck = useMemoRequiredCheck({
+    destination: mergeForm.destination,
+    networkKey: memoCheckNetworkKey,
+    networkContext: activeNetwork,
+    enabled: activeTab === "Wallet" && Boolean(publicKey),
+  });
   const contacts = useContacts(networkId, activeNetwork);
   const contactLookalikeIndex = useMemo(
     () => buildLookalikeIndex(contacts),
@@ -1682,10 +1719,21 @@ export default function App() {
       async () => {
         setLoading("merge");
         try {
+          const preSignMemoCheck = await mergeMemoCheck.verifyBeforeSign({
+            destinationOverride: mergeForm.destination,
+          });
+          if (!preSignMemoCheck.allowed) {
+            showToast(
+              "Destination requires a memo (SEP-29). Explicitly confirm continuing without a memo first.",
+              "error"
+            );
+            return;
+          }
           const result = await mergeAccountWithFreighter(
             publicKey,
             mergeForm.destination,
-            mergeForm.retypeDestination
+            mergeForm.retypeDestination,
+            { allowMissingMemo: mergeMemoCheck.confirmedWithoutMemo }
           );
           showToast(
             `Account merge submitted · ${result.hash.slice(0, 12)}…`,
@@ -1735,15 +1783,11 @@ export default function App() {
     }
   };
 
-  const handleCreateClaimable = async (e) => {
-    e.preventDefault();
+  const handleCreateClaimable = async ({ claimants, amount, assetKey }) => {
     if (!publicKey) return showToast("Connect a wallet first.", "error");
-    if (!claimableForm.claimant) {
-      return showToast("Claimant is required.", "error");
-    }
-    const selected = balances.find((b) => b.key === claimableForm.assetKey);
+    const selected = balances.find((b) => b.key === assetKey);
     if (!selected) return showToast("Choose an asset you hold.", "error");
-    if (parseFloat(claimableForm.amount) > parseFloat(selected.balance)) {
+    if (parseFloat(amount) > parseFloat(selected.balance)) {
       return showToast(
         `Insufficient ${selected.code} balance. Available: ${selected.balance}.`,
         "error"
@@ -1757,25 +1801,17 @@ export default function App() {
         : { isNative: false, code: selected.code, issuer: selected.issuer };
       const result = await createClaimableBalanceWithFreighter({
         publicKey,
-        claimant: claimableForm.claimant,
-        amount: claimableForm.amount,
+        claimants,
+        amount,
         asset,
-        predicateMode: claimableForm.predicateMode,
-        ledgerTime: claimableForm.ledgerTime,
       });
       setClaimableResult({ type: "created", hash: result.hash });
-      setClaimableForm({
-        claimant: "",
-        amount: "",
-        assetKey: "native",
-        predicateMode: "unconditional",
-        ledgerTime: "",
-      });
       try {
         setBalances(await getAccountBalances(publicKey));
       } catch {
         /* balances refresh separately */
       }
+      await handleClaimableRefresh().catch(() => {});
       showToast(
         `Claimable balance created · ${result.hash.slice(0, 12)}…`,
         "success",
@@ -1852,7 +1888,15 @@ export default function App() {
     clearAccountState();
     setPublicKey(address);
     // Generate a scannable QR code for the connected public address.
-    setQrCodeDataUrl(await generateAddressQrCode(address));
+    setQrCodePending(true);
+    try {
+      setQrCodeDataUrl(await generateAddressQrCode(address));
+    } catch (error) {
+      globalErrorCollector.record("qr", error);
+      setQrCodeDataUrl(null);
+    } finally {
+      setQrCodePending(false);
+    }
     try {
       const next = await getAccountBalances(address);
       setBalances(next);
@@ -1953,6 +1997,7 @@ export default function App() {
       setLatestLedgerSeq(null);
       submitGuardRef.current.reset();
       setNetworkId(id);
+      void capabilities.refresh({ networkId: id }).catch(() => {});
       setLabInfo(null);
       setLabState(null);
       setBalances([]);
@@ -2477,13 +2522,27 @@ export default function App() {
     const args = sendFormArgs();
     if (!args) return null;
 
+    const preSignMemoCheck = await sendMemoCheck.verifyBeforeSign({
+      destinationOverride: args.destination,
+      memoTypeOverride: args.memoType,
+      memoOverride: args.memo,
+    });
+    if (!preSignMemoCheck.allowed) {
+      showToast(
+        "Destination requires a memo (SEP-29). Add a memo or explicitly confirm continuing without one.",
+        "error"
+      );
+      return null;
+    }
+
     return buildPaymentEnvelope(
       publicKey,
       args.destination,
       args.amount,
       args.asset,
       args.memoType,
-      args.memo
+      args.memo,
+      { allowMissingMemo: sendMemoCheck.confirmedWithoutMemo }
     );
   };
 
@@ -2543,6 +2602,20 @@ export default function App() {
           }
           return;
         }
+
+        const preSignMemoCheck = await sendMemoCheck.verifyBeforeSign({
+          destinationOverride: args.destination,
+          memoTypeOverride: args.memoType,
+          memoOverride: args.memo,
+        });
+        if (!preSignMemoCheck.allowed) {
+          showToast(
+            "Destination requires a memo (SEP-29). Add a memo or explicitly confirm continuing without one.",
+            "error"
+          );
+          return;
+        }
+
         setSigningConfirmationOpen(true);
       },
       "send"
@@ -2587,6 +2660,18 @@ export default function App() {
     setSigningConfirmationOpen(false);
     setLoading("send");
     try {
+      const preSignMemoCheck = await sendMemoCheck.verifyBeforeSign({
+        destinationOverride: sendForm.destination,
+        memoTypeOverride: sendForm.memoType,
+        memoOverride: sendForm.memo,
+      });
+      if (!preSignMemoCheck.allowed) {
+        showToast(
+          "Destination requires a memo (SEP-29). Add a memo or explicitly confirm continuing without one.",
+          "error"
+        );
+        return;
+      }
       const result = await submitEnvelopeWithFreighter(unsignedEnvelope, publicKey);
       trackSubmission(result.hash, "payment");
       saveSendFormMemory({ destination: sendForm.destination, assetKey: sendForm.assetKey }, balances);
@@ -2777,6 +2862,12 @@ export default function App() {
     if (pathForm.destAssetType === "credit" && (!pathForm.destCode || !pathForm.destIssuer)) {
       return showToast("Destination asset code and issuer are required.", "error");
     }
+    if (pathMemoCheck.isBlocked) {
+      return showToast(
+        "Destination requires a memo (SEP-29). Explicitly confirm continuing without a memo first.",
+        "error"
+      );
+    }
 
     return guardLookalikeDestination(
       pathForm.destination,
@@ -2920,6 +3011,7 @@ export default function App() {
             sendMax: pathForm.mode === "strictReceive" ? paymentBound : undefined,
             path: paymentPath,
             timeoutSeconds: 60,
+            allowMissingMemo: pathMemoCheck.confirmedWithoutMemo,
           });
 
           trackSubmission(result.hash, "pathPayment");
@@ -5140,6 +5232,12 @@ export default function App() {
     }
   }, [activeContractId]);
 
+  // Fetch the deployed code entry and its metadata when the Lab is shown.
+  useEffect(() => {
+    if (activeTab !== "Lab") return;
+    refreshCodeTtl();
+  }, [activeTab, refreshCodeTtl]);
+
   const handleExtendCodeTtl = async () => {
     if (!publicKey) return showToast("Connect a wallet first.", "error");
     if (!activeContractId) {
@@ -5749,15 +5847,20 @@ export default function App() {
     }
   };
 
-  const handleDecodeEnvelope = (event) => {
+  const handleDecodeEnvelope = async (event) => {
     event.preventDefault();
     setDecodeError(null);
     setDecodedEnvelope(null);
+    setDecodePending(true);
     try {
+      const { decodeEnvelope } = await import("./envelopeDecoder");
       setDecodedEnvelope(decodeEnvelope(envelopeXdr, activeNetwork.passphrase));
     } catch (error) {
+      globalErrorCollector.record("decode", error);
       setDecodedEnvelope(null);
       setDecodeError(error.message || "Could not decode the envelope.");
+    } finally {
+      setDecodePending(false);
     }
   };
 
@@ -6150,6 +6253,10 @@ export default function App() {
     handleSponsor,
   ];
 
+  const codeTtlMetaCheck = codeTtl
+    ? checkContractInterfaceVersion(codeTtl.contractMeta || [])
+    : null;
+
   return (
     <div className="app">
       <div className="aurora" aria-hidden="true" />
@@ -6259,6 +6366,12 @@ export default function App() {
         </div>
         <LatestLedgerHeader networkId={networkId} clock={ledgerClock} />
         <ConnectivityBadge phase={connection.phase} />
+        <CapabilityStatusChip
+          networkId={networkId}
+          activePassphrase={activeNetwork.passphrase}
+          walletPassphrase={walletState?.networkPassphrase}
+        />
+        <NetworkHealthPanel network={activeNetwork} />
         <div className="network">
           <span className="eyebrow">Network</span>
           <select
@@ -6399,6 +6512,11 @@ export default function App() {
                   Explorer ↗
                 </a>
               </div>
+              {qrCodePending && (
+                <div className="qr-code-panel qr-code-panel--loading">
+                  <PanelSkeleton label="QR code" />
+                </div>
+              )}
               {qrCodeDataUrl && (
                 <div className="qr-code-panel">
                   <img
@@ -6535,6 +6653,22 @@ export default function App() {
           onClick={() => downloadTxLog({ toJSON: () => JSON.stringify(submitted, null, 2) })}>
           Export submitted transactions
         </button>}
+        <NotificationCentre
+          publicKey={publicKey}
+          networkId={networkId}
+          ownTxHashes={submitted.map((entry) => entry.hash).filter(Boolean)}
+          nativeBalance={nativeBalance?.balance ?? null}
+          minimumBalance={
+            baseReserveInStroops != null && accountDetails
+              ? calculateMinimumBalance(
+                  baseReserveInStroops,
+                  accountDetails.subentryCount ?? 0
+                )
+              : null
+          }
+          onNavigate={activateTab}
+        />
+
         <UpdatePrompt ready={updateReady} />
         <OfflineNotice
           phase={connection.phase}
@@ -6551,6 +6685,9 @@ export default function App() {
           aria-labelledby={`tab-${tabSlug(activeTab)}`}
           tabIndex={0}
         >
+          {/* A panel failure stays inside this boundary; the header and tabs keep working. */}
+          <PanelBoundary name={activeTab} networkId={networkId}>
+            <Suspense fallback={<PanelSkeleton label={`${activeTab} panel`} />}>
           {/* A disabled fieldset disables every control inside it, so nothing offline can build, sign or submit. */}
           <fieldset className="panel__fence" disabled={Boolean(actionBlockReason(connection.phase, activeTab))}>
           {lookalikePrompt && (
@@ -6845,10 +6982,23 @@ export default function App() {
                       placeholder="G..."
                       required
                     />
+                    <MemoRequiredNotice
+                      idPrefix="merge"
+                      check={mergeMemoCheck.check}
+                      checking={mergeMemoCheck.checking}
+                      hasMemo={false}
+                      canAddMemo={false}
+                      confirmedWithoutMemo={mergeMemoCheck.confirmedWithoutMemo}
+                      onConfirmChange={mergeMemoCheck.setConfirmedWithoutMemo}
+                    />
                     <button
                       className="btn btn--primary"
                       type="submit"
-                      disabled={loading === "merge" || mergeBlockers.length > 0}
+                      disabled={
+                        loading === "merge" ||
+                        mergeBlockers.length > 0 ||
+                        mergeMemoCheck.isBlocked
+                      }
                     >
                       {loading === "merge" ? (
                         <>
@@ -7442,6 +7592,22 @@ export default function App() {
                 </div>
               )}
 
+              <ClaimableCreatePanel
+                publicKey={publicKey}
+                balances={balances}
+                baseReserveStroops={baseReserveInStroops}
+                loading={loading}
+                onCreate={handleCreateClaimable}
+              />
+
+              <EscrowPanel
+                publicKey={publicKey}
+                networkId={networkId}
+                balances={balances}
+                baseReserveStroops={baseReserveInStroops}
+                showToast={showToast}
+              />
+
               <div className="section">
                 <h3 className="subhead">Claimable balances you can claim</h3>
                 {claimableToClaim.length > 0 ? (
@@ -7450,7 +7616,19 @@ export default function App() {
                       <li key={balance.id} className="balance-row">
                         <div>
                           <strong>{balance.amount} {balance.asset}</strong>
-                          {balance.claimStatus === "not-yet" ? (
+                          {balance.predicateDescription && (
+                            <span className="muted">
+                              {balance.predicateDescription}
+                            </span>
+                          )}
+                          {balance.predicateTree?.length > 0 && (
+                            <pre className="muted">
+                              {balance.predicateTree.join("\n")}
+                            </pre>
+                          )}
+                          {balance.claimStatus === "expired" ? (
+                            <span className="muted">No longer claimable</span>
+                          ) : balance.claimStatus === "not-yet" ? (
                             <span className="muted">
                               Not yet claimable — opens{" "}
                               {new Date(balance.claimOpensAt).toLocaleString()}
@@ -8491,13 +8669,15 @@ export default function App() {
           )}
 
           {activeTab === "Compose" && (
-            <ComposePanel
-              key={`${networkId}:${publicKey ?? ""}`}
-              publicKey={publicKey}
-              networkId={networkId}
-              network={activeNetwork}
-              contacts={contacts}
-            />
+            <PanelBoundary name="Compose" networkId={networkId}>
+              <ComposePanel
+                key={`${networkId}:${publicKey ?? ""}`}
+                publicKey={publicKey}
+                networkId={networkId}
+                network={activeNetwork}
+                contacts={contacts}
+              />
+            </PanelBoundary>
           )}
 
           {activeTab === "Contacts" && (
@@ -8576,6 +8756,15 @@ export default function App() {
                     account).
                   </p>
                 )}
+                <MemoRequiredNotice
+                  idPrefix="send"
+                  check={sendMemoCheck.check}
+                  checking={sendMemoCheck.checking}
+                  hasMemo={sendMemoCheck.hasMemo}
+                  canAddMemo={true}
+                  confirmedWithoutMemo={sendMemoCheck.confirmedWithoutMemo}
+                  onConfirmChange={sendMemoCheck.setConfirmedWithoutMemo}
+                />
                 <label className="label" htmlFor="send-asset">
                   Asset
                 </label>
@@ -8699,7 +8888,11 @@ export default function App() {
                     className="btn btn--secondary"
                     type="button"
                     onClick={handlePreviewEnvelope}
-                    disabled={loading === "preview" || requireWallet}
+                    disabled={
+                      loading === "preview" ||
+                      requireWallet ||
+                      sendMemoCheck.isBlocked
+                    }
                   >
                     {loading === "preview" ? (
                       <>
@@ -8716,7 +8909,8 @@ export default function App() {
                       loading === "send" ||
                       loading === "preview" ||
                       signingConfirmationOpen ||
-                      requireWallet
+                      requireWallet ||
+                      sendMemoCheck.isBlocked
                     }
                   >
                     {loading === "send" ? (
@@ -8835,6 +9029,16 @@ export default function App() {
             </div>
           )}
 
+          {activeTab === "Send" && (
+            <BatchPayoutPanel
+              publicKey={publicKey}
+              networkId={networkId}
+              balances={balances}
+              baseReserveStroops={baseReserveInStroops}
+              showToast={showToast}
+            />
+          )}
+
           {activeTab === "Path" && (
             <div className="section">
               <h2>Path payment</h2>
@@ -8872,6 +9076,15 @@ export default function App() {
                   networkId={networkId}
                   network={activeNetwork}
                   required
+                />
+                <MemoRequiredNotice
+                  idPrefix="path"
+                  check={pathMemoCheck.check}
+                  checking={pathMemoCheck.checking}
+                  hasMemo={false}
+                  canAddMemo={false}
+                  confirmedWithoutMemo={pathMemoCheck.confirmedWithoutMemo}
+                  onConfirmChange={pathMemoCheck.setConfirmedWithoutMemo}
                 />
 
                 <label className="label" htmlFor="path-send-asset">
@@ -9117,7 +9330,11 @@ export default function App() {
                 <button
                   className="btn btn--primary"
                   type="submit"
-                  disabled={loading === "path" || requireWallet}
+                  disabled={
+                    loading === "path" ||
+                    requireWallet ||
+                    pathMemoCheck.isBlocked
+                  }
                 >
                   {loading === "path" ? (
                     <>
@@ -9512,7 +9729,9 @@ export default function App() {
                   operation will appear here.
                 </p>
               )}
-              <TransactionHashLookup key={networkId} />
+              <PanelBoundary name="Transaction hash lookup" networkId={networkId}>
+                <TransactionHashLookup key={networkId} />
+              </PanelBoundary>
             </div>
           )}
 
@@ -10198,7 +10417,9 @@ export default function App() {
                     </div>
                   )}
                   {labState ? (
-                    <LabContractState labState={labState} publicKey={publicKey} />
+                    <PanelBoundary name="Lab contract state" networkId={networkId}>
+                      <LabContractState labState={labState} publicKey={publicKey} />
+                    </PanelBoundary>
                   ) : (
                     <p className="muted">
                       {activeContractId
@@ -10216,25 +10437,27 @@ export default function App() {
                       </p>
                     </div>
                   )}
-                  <LabAdminPanel
-                    adminState={adminState}
-                    publicKey={publicKey}
-                    paused={registrationPaused}
-                    proposeAdminForm={proposeAdminForm}
-                    setProposeAdminForm={setProposeAdminForm}
-                    onProposeAdmin={handleProposeAdmin}
-                    onAcceptAdmin={handleAcceptAdmin}
-                    onSetPaused={handleSetPaused}
-                    onGrantRole={handleGrantRole}
-                    onRevokeRole={handleRevokeRole}
-                    onModerateRemove={handleModerateRemove}
-                    onLiftBlock={handleLiftBlock}
-                    onLookupBuilder={handleLookupBuilder}
-                    onExecuteAction={handleExecuteAction}
-                    onCancelAction={handleCancelAction}
-                    loading={loading}
-                    Spinner={Spinner}
-                  />
+                  <PanelBoundary name="Lab admin" networkId={networkId}>
+                    <LabAdminPanel
+                      adminState={adminState}
+                      publicKey={publicKey}
+                      paused={registrationPaused}
+                      proposeAdminForm={proposeAdminForm}
+                      setProposeAdminForm={setProposeAdminForm}
+                      onProposeAdmin={handleProposeAdmin}
+                      onAcceptAdmin={handleAcceptAdmin}
+                      onSetPaused={handleSetPaused}
+                      onGrantRole={handleGrantRole}
+                      onRevokeRole={handleRevokeRole}
+                      onModerateRemove={handleModerateRemove}
+                      onLiftBlock={handleLiftBlock}
+                      onLookupBuilder={handleLookupBuilder}
+                      onExecuteAction={handleExecuteAction}
+                      onCancelAction={handleCancelAction}
+                      loading={loading}
+                      Spinner={Spinner}
+                    />
+                  </PanelBoundary>
                   {labStateError && (
                     <div className="info-box info-box--warning">
                       <span className="eyebrow">Contract state</span>
@@ -10359,7 +10582,7 @@ export default function App() {
                       className="input"
                       type="text"
                       maxLength={56}
-                      placeholder="G…"
+                      placeholder="G… or C…"
                       value={builderAddress}
                       onChange={(e) => setBuilderAddress(e.target.value)}
                     />
@@ -10463,6 +10686,18 @@ export default function App() {
                       </p>
                     )}
                   </form>
+                  <PasskeyPanel
+                    key={activeNetwork.id}
+                    payer={publicKey}
+                    contractId={activeContractId}
+                    testnet={activeNetwork.id === "TESTNET"}
+                    wasmHash={import.meta.env.VITE_PASSKEY_ACCOUNT_WASM_HASH || PASSKEY_ACCOUNT_WASM_HASH}
+                    getRpc={() => getRpcServerFor(captureNetworkContext(activeNetwork))}
+                    networkPassphrase={activeNetwork.passphrase}
+                    signTransaction={async (xdr) => (await signTransactionWithWallet(xdr, { address: publicKey, networkPassphrase: activeNetwork.passphrase })).toXDR()}
+                    load={() => persistentStore.snapshot("passkey") ?? null}
+                    save={(value) => persistentStore.writeSetting("passkey", value ?? undefined)}
+                  />
                   {feeNotice && (
                     <div className="info-box info-box--warning" role="alert">
                       <span className="eyebrow">Fee ceiling</span>
@@ -11219,6 +11454,36 @@ export default function App() {
                       </button>
                     </div>
                   )}
+                  {codeTtl && (
+                    <div className="info-box">
+                      <span className="eyebrow">Contract metadata</span>
+                      {codeTtl.contractMeta?.length ? (
+                        <>
+                          <div className="metadata-grid">
+                            {codeTtl.contractMeta.map((entry, index) => (
+                              <div key={`${entry.key}-${index}`}>
+                                <span className="metadata-label">{entry.key}</span>
+                                <span className="metadata-value">{entry.value}</span>
+                              </div>
+                            ))}
+                          </div>
+                          {codeTtlMetaCheck && !codeTtlMetaCheck.ok && (
+                            <div className="info-box info-box--warning" style={{ marginTop: 8 }}>
+                              <p className="muted">{codeTtlMetaCheck.message}</p>
+                            </div>
+                          )}
+                          {codeTtlMetaCheck?.ok && (
+                            <p className="muted">
+                              Interface version {codeTtlMetaCheck.actual} matches this Lab
+                              (expected {EXPECTED_INTERFACE_VERSION}).
+                            </p>
+                          )}
+                        </>
+                      ) : (
+                        <p className="muted">No metadata</p>
+                      )}
+                    </div>
+                  )}
 
                   <div className="section__row">
                     <div className="subhead">Contract event tail</div>
@@ -11500,7 +11765,9 @@ export default function App() {
                   </div>
                 )}
               </div>
-              <MultisigCosignPanel walletName={walletName} publicKey={publicKey} onToast={showToast} seedXdr={cosignSeed} />
+              <PanelBoundary name="Multisig cosign" networkId={networkId}>
+                <MultisigCosignPanel walletName={walletName} publicKey={publicKey} onToast={showToast} seedXdr={cosignSeed} />
+              </PanelBoundary>
               {!labInfo && !labError && (
                 <p className="muted">Open this tab to probe the backend.</p>
               )}
@@ -11526,37 +11793,45 @@ export default function App() {
           )}
 
           {activeTab === "Contract data" && (
-            <ContractInspector
-              key={`${activeContractId}-${networkId}-${getActiveNetwork().rpcUrl}`}
-              initialContractId={activeContractId || ""}
-              publicKey={publicKey}
-              networkContext={captureNetworkContext(getActiveNetwork())}
-            />
+            <PanelBoundary name="Contract inspector" networkId={networkId}>
+              <ContractInspector
+                key={`${activeContractId}-${networkId}-${getActiveNetwork().rpcUrl}`}
+                initialContractId={activeContractId || ""}
+                publicKey={publicKey}
+                networkContext={captureNetworkContext(getActiveNetwork())}
+              />
+            </PanelBoundary>
           )}
 
           {activeTab === "Commit-reveal" && (
-            <CommitRevealPanel
-              key={`${activeContractId}-${networkId}-${getActiveNetwork().rpcUrl}`}
-              initialContractId={activeContractId || ""}
-              publicKey={publicKey}
-              networkContext={captureNetworkContext(getActiveNetwork())}
-            />
+            <PanelBoundary name="Commit-reveal" networkId={networkId}>
+              <CommitRevealPanel
+                key={`${activeContractId}-${networkId}-${getActiveNetwork().rpcUrl}`}
+                initialContractId={activeContractId || ""}
+                publicKey={publicKey}
+                networkContext={captureNetworkContext(getActiveNetwork())}
+              />
+            </PanelBoundary>
           )}
 
           {activeTab === "Portfolio" && (
-            <AccountPortfolio
-              key={`${networkId}-${getActiveNetwork().horizonUrl}`}
-              networkId={networkId}
-              network={getActiveNetwork()}
-            />
+            <PanelBoundary name="Account portfolio" networkId={networkId}>
+              <AccountPortfolio
+                key={`${networkId}-${getActiveNetwork().horizonUrl}`}
+                networkId={networkId}
+                network={getActiveNetwork()}
+              />
+            </PanelBoundary>
           )}
 
           {activeTab === "Full export" && (
-            <AccountOperationExport
-              key={`${publicKey}-${networkId}-${getActiveNetwork().horizonUrl}`}
-              publicKey={publicKey}
-              horizonUrl={getActiveNetwork().horizonUrl}
-            />
+            <PanelBoundary name="Account operation export" networkId={networkId}>
+              <AccountOperationExport
+                key={`${publicKey}-${networkId}-${getActiveNetwork().horizonUrl}`}
+                publicKey={publicKey}
+                horizonUrl={getActiveNetwork().horizonUrl}
+              />
+            </PanelBoundary>
           )}
 
           {activeTab === "History" && (
@@ -12503,6 +12778,7 @@ export default function App() {
                 </button>
               </form>
 
+              {decodePending && <PanelSkeleton label="envelope decoder" />}
               {decodeError && (
                 <div className="info-box info-box--warning">
                   <span className="eyebrow">Decode failed</span>
@@ -12876,6 +13152,8 @@ export default function App() {
             </div>
           )}
           </fieldset>
+            </Suspense>
+          </PanelBoundary>
         </section>
       </main>
 

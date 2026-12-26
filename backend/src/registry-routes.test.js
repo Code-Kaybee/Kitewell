@@ -68,6 +68,11 @@ test("builder pages and single lookups return names, cursor, and stable 404", as
   assert.deepEqual(await get(`/api/registry/builders/${other}`), {
     status: 404, body: { error: "Builder not found" },
   });
+  // A contract account (C-address) is a valid builder address on this route.
+  assert.deepEqual(await get(`/api/registry/builders/${contractId}`), {
+    status: 404, body: { error: "Builder not found" },
+  });
+  assert.equal((await get(`/api/account/${contractId}`)).status, 400);
 });
 
 test("bad pagination and address parameters are rejected", async (t) => {
